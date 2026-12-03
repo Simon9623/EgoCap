@@ -1,0 +1,58 @@
+diff -ruN a/include/Settings.h b/include/Settings.h
+--- a/include/Settings.h	2026-12-03 09:41:23.518084943 +0800
++++ b/include/Settings.h	2026-12-03 09:41:32.848050167 +0800
+@@ -91,6 +91,7 @@
+         float imuFrequency() {return imuFrequency_;}
+         Sophus::SE3f Tbc() {return Tbc_;}
+         bool insertKFsWhenLost() {return insertKFsWhenLost_;}
++        bool fastInit() {return fastInit_;}  // EgoCap: IMU.fastInit (新格式設定檔原本不讀)
+ 
+         float depthMapFactor() {return depthMapFactor_;}
+ 
+@@ -192,6 +193,7 @@
+         float imuFrequency_;
+         Sophus::SE3f Tbc_;
+         bool insertKFsWhenLost_;
++        bool fastInit_ = false;
+ 
+         /*
+          * RGBD stuff
+diff -ruN a/src/LocalMapping.cc b/src/LocalMapping.cc
+--- a/src/LocalMapping.cc	2026-12-03 09:41:23.519084939 +0800
++++ b/src/LocalMapping.cc	2026-12-03 09:41:32.849050164 +0800
+@@ -135,7 +135,8 @@
+                             mTinit += mpCurrentKeyFrame->mTimeStamp - mpCurrentKeyFrame->mPrevKF->mTimeStamp;
+                         if(!mpCurrentKeyFrame->GetMap()->GetIniertialBA2())
+                         {
+-                            if((mTinit<10.f) && (dist<0.02))
++                            // EgoCap: 單目才需要 (尺度要靠運動才可觀); RGB-D 尺度來自深度, 坐著錄影頭部移動很小時不重置地圖
++                            if((mTinit<10.f) && (dist<0.02) && mbMonocular)
+                             {
+                                 cout << "Not enough motion for initializing. Reseting..." << endl;
+                                 unique_lock<mutex> lock(mMutexReset);
+diff -ruN a/src/Settings.cc b/src/Settings.cc
+--- a/src/Settings.cc	2026-12-03 09:41:23.519084939 +0800
++++ b/src/Settings.cc	2026-12-03 09:41:32.849050164 +0800
+@@ -429,6 +429,9 @@
+         else{
+             insertKFsWhenLost_ = true;
+         }
++
++        readParameter<int>(fSettings,"IMU.fastInit",found,false);
++        fastInit_ = found && readParameter<int>(fSettings,"IMU.fastInit",found,false) != 0;
+     }
+ 
+     void Settings::readRGBD(cv::FileStorage& fSettings) {
+diff -ruN a/src/Tracking.cc b/src/Tracking.cc
+--- a/src/Tracking.cc	2026-12-03 09:41:23.519084939 +0800
++++ b/src/Tracking.cc	2026-12-03 09:41:32.849050164 +0800
+@@ -603,6 +603,9 @@
+     //IMU parameters
+     Sophus::SE3f Tbc = settings->Tbc();
+     mInsertKFsLost = settings->insertKFsWhenLost();
++    mFastInit = settings->fastInit();  // EgoCap
++    if(mFastInit)
++        cout << "Fast IMU initialization. Acceleration is not checked" << endl;
+     mImuFreq = settings->imuFrequency();
+     mImuPer = 0.001; //1.0 / (double) mImuFreq;     //TODO: ESTO ESTA BIEN?
+     float Ng = settings->noiseGyro();

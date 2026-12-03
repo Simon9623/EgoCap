@@ -1,0 +1,60 @@
+diff -ruN a/include/ORBextractor.h b/include/ORBextractor.h
+--- a/include/ORBextractor.h	2026-12-03 09:32:29.748604211 +0800
++++ b/include/ORBextractor.h	2026-12-03 09:32:29.749604212 +0800
+@@ -82,6 +82,11 @@
+ 
+     std::vector<cv::Mat> mvImagePyramid;
+ 
++    // EgoCap: 排除特徵點的遮罩 (CV_8U, 第 0 層影像大小, 非 0 = 不取特徵, 例如移動中的手 / 手臂)。
++    // 所有 extractor 共用 (追蹤在單一執行緒依序擷取), 呼叫 Track* / 建 Frame 前設定; 空 = 不遮罩。
++    // 在 FAST 之後、四元樹分配之前過濾, 特徵點名額會分給遮罩外的區域。
++    static cv::Mat sMaskEgoCap;
++
+ protected:
+ 
+     void ComputePyramid(cv::Mat image);
+diff -ruN a/src/ORBextractor.cc b/src/ORBextractor.cc
+--- a/src/ORBextractor.cc	2026-12-03 09:32:29.748604211 +0800
++++ b/src/ORBextractor.cc	2026-12-03 09:32:29.749604212 +0800
+@@ -68,6 +68,25 @@
+ namespace ORB_SLAM3
+ {
+ 
++    cv::Mat ORBextractor::sMaskEgoCap;
++
++    // EgoCap: 去掉落在 sMaskEgoCap 內的 FAST 角點 (cell 座標 + 偏移 (ox, oy) = 該層影像座標, 乘 scale = 第 0 層)
++    static void RemoveMaskedEgoCap(std::vector<cv::KeyPoint> &vKeys, float ox, float oy, float scale)
++    {
++        const cv::Mat &M = ORBextractor::sMaskEgoCap;
++        if(M.empty() || vKeys.empty())
++            return;
++        size_t n = 0;
++        for(size_t i=0; i<vKeys.size(); i++)
++        {
++            const int x = cvRound((vKeys[i].pt.x + ox) * scale), y = cvRound((vKeys[i].pt.y + oy) * scale);
++            const bool masked = x >= 0 && y >= 0 && x < M.cols && y < M.rows && M.at<uchar>(y, x);
++            if(!masked)
++                vKeys[n++] = vKeys[i];
++        }
++        vKeys.resize(n);
++    }
++
+     const int PATCH_SIZE = 31;
+     const int HALF_PATCH_SIZE = 15;
+     const int EDGE_THRESHOLD = 19;
+@@ -825,6 +844,7 @@
+ 
+                     FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                          vKeysCell,iniThFAST,true);
++                    RemoveMaskedEgoCap(vKeysCell, iniX, iniY, mvScaleFactor[level]);
+ 
+                     /*if(bRight && j <= 13){
+                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+@@ -844,6 +864,7 @@
+                     {
+                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                              vKeysCell,minThFAST,true);
++                        RemoveMaskedEgoCap(vKeysCell, iniX, iniY, mvScaleFactor[level]);
+                         /*if(bRight && j <= 13){
+                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                  vKeysCell,5,true);

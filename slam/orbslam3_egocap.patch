@@ -1,0 +1,110 @@
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-10-15 17:49:19.277557464 +0800
++++ b/CMakeLists.txt	2026-10-15 17:49:19.288557440 +0800
+@@ -14,12 +14,12 @@
+ 
+ # Check C++11 or C++0x support
+ include(CheckCXXCompilerFlag)
+-CHECK_CXX_COMPILER_FLAG("-std=c++11" COMPILER_SUPPORTS_CXX11)
++CHECK_CXX_COMPILER_FLAG("-std=c++14" COMPILER_SUPPORTS_CXX11)
+ CHECK_CXX_COMPILER_FLAG("-std=c++0x" COMPILER_SUPPORTS_CXX0X)
+ if(COMPILER_SUPPORTS_CXX11)
+-   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
++   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++14")
+    add_definitions(-DCOMPILEDWITHC11)
+-   message(STATUS "Using flag -std=c++11.")
++   message(STATUS "Using flag -std=c++14.")
+ elseif(COMPILER_SUPPORTS_CXX0X)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++0x")
+    add_definitions(-DCOMPILEDWITHC0X)
+diff -ruN a/include/System.h b/include/System.h
+--- a/include/System.h	2026-10-15 17:49:19.278557462 +0800
++++ b/include/System.h	2026-10-15 17:49:19.288557440 +0800
+@@ -167,6 +167,10 @@
+     // See format details at: http://www.cvlibs.net/datasets/kitti/eval_odometry.php
+     void SaveTrajectoryKITTI(const string &filename);
+ 
++    // EgoCap: 每一幀 (含追蹤失敗) 在最大 map 世界座標下的相機位姿 Twc,不重新以第一個 keyframe 為原點,
++    // 所以 IMU 初始化後世界座標的 z 軸與重力方向相反 (z 朝上)。另存該 map 的地圖點。
++    void SaveTrajectoryEgoCap(const string &filename, const string &mapPointsFilename);
++
+     // TODO: Save/Load functions
+     // SaveMap(const string &filename);
+     // LoadMap(const string &filename);
+diff -ruN a/src/System.cc b/src/System.cc
+--- a/src/System.cc	2026-10-15 17:49:19.278557462 +0800
++++ b/src/System.cc	2026-10-15 17:49:35.726522530 +0800
+@@ -1318,6 +1318,73 @@
+ }
+ 
+ 
++void System::SaveTrajectoryEgoCap(const string &filename, const string &mapPointsFilename)
++{
++    vector<Map*> vpMaps = mpAtlas->GetAllMaps();
++    size_t numMaxKFs = 0;
++    Map* pBiggerMap = nullptr;
++    for(Map* pMap : vpMaps)
++    {
++        if(pMap->GetAllKeyFrames().size() > numMaxKFs)
++        {
++            numMaxKFs = pMap->GetAllKeyFrames().size();
++            pBiggerMap = pMap;
++        }
++    }
++
++    ofstream f(filename.c_str());
++    f << fixed;
++    f << "# maps " << vpMaps.size() << " biggest_map_id " << (pBiggerMap ? (long)pBiggerMap->GetId() : -1)
++      << " keyframes " << numMaxKFs << " imu_initialized " << (pBiggerMap && pBiggerMap->isImuInitialized()) << endl;
++    f << "# t ok tx ty tz qx qy qz qw   (Twc, world = biggest map)" << endl;
++
++    list<ORB_SLAM3::KeyFrame*>::iterator lRit = mpTracker->mlpReferences.begin();
++    list<double>::iterator lT = mpTracker->mlFrameTimes.begin();
++    list<bool>::iterator lbL = mpTracker->mlbLost.begin();
++    for(auto lit=mpTracker->mlRelativeFramePoses.begin(), lend=mpTracker->mlRelativeFramePoses.end();
++        lit!=lend; lit++, lRit++, lT++, lbL++)
++    {
++        KeyFrame* pKF = *lRit;
++        Sophus::SE3f Trw;
++        bool ok = !(*lbL) && pKF && pBiggerMap;
++        while(ok && pKF->isBad())
++        {
++            Trw = Trw * pKF->mTcp;
++            pKF = pKF->GetParent();
++            ok = pKF != nullptr;
++        }
++        ok = ok && pKF->GetMap() == pBiggerMap;
++
++        f << setprecision(6) << *lT << " " << (ok ? 1 : 0);
++        if(ok)
++        {
++            Sophus::SE3f Twc = ((*lit) * Trw * pKF->GetPose()).inverse();
++            Eigen::Quaternionf q = Twc.unit_quaternion();
++            Eigen::Vector3f t = Twc.translation();
++            f << setprecision(9) << " " << t(0) << " " << t(1) << " " << t(2)
++              << " " << q.x() << " " << q.y() << " " << q.z() << " " << q.w();
++        }
++        else
++            f << " nan nan nan nan nan nan nan";
++        f << endl;
++    }
++    f.close();
++
++    ofstream fp(mapPointsFilename.c_str());
++    fp << fixed << setprecision(5);
++    if(pBiggerMap)
++    {
++        for(MapPoint* pMP : pBiggerMap->GetAllMapPoints())
++        {
++            if(!pMP || pMP->isBad())
++                continue;
++            Eigen::Vector3f p = pMP->GetWorldPos();
++            fp << p(0) << " " << p(1) << " " << p(2) << endl;
++        }
++    }
++    fp.close();
++}
++
+ int System::GetTrackingState()
+ {
+     unique_lock<mutex> lock(mMutexState);

@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Step 2: 離線處理 video.mp4 -> 去畸變 -> 深度 -> WiLoR 手部 -> metric 對齊 -> 平滑。
+
+深度 = RealSense D435F 硬體深度 (01_record.py 錄的 depth.h5, 讀取時對齊到彩色, 見 egocap/realsense.py open_depth)。
+輸出 data/processed/<session>/results.h5:
+  attrs: calib (JSON), alpha, session, depth_source (realsense)
+  /K (3,3) 去畸變內參, /resolution, /frame_idx (N,), /timestamps (N,) [s]
+  /depth (N,H,W) uint16 [mm] (RealSense: 0 = 無深度, 例如 < 0.2 m、反光、遮擋邊緣)
+  /hands/{left,right}/
+     joints_cam (N,21,3) [m] (x/y 經 2D 反投影修正), joints_cam_rigid (未修正), kp2d (N,21,2), conf, valid, source, n_depth, reproj_px,
+     global_orient, hand_pose, betas,
+     joints_cam_smooth (N,21,3), smooth_valid, smooth_status (N,21), smooth_in_world (N,) 該幀是否在 SLAM 世界座標平滑
+     attrs (hands 群組): smooth_params (KFParams JSON), smooth_frame (world / cam)
+     joints_world, joints_world_smooth (N,21,3): 上兩者轉到水平座標 (R_world_cam @ p)
+     pose_world, pose_world_smooth (N,4,4): 手部位姿 (水平座標, egocap/poses.py wrist_pinch_frame = 訓練資料的
+                                            --hand-frame wrist_pinch; 原點 = 拇指尖/食指尖中點, z = 手腕 -> 該中點,
+                                            x = 手掌橫向軸垂直於 z 的分量 (手背朝上兩手都朝左), y = z×x; 無效幀 = NaN)
+     (有 /slam 時另有 pose_slam, pose_slam_smooth: SLAM 世界座標); hands.attrs["pose_frame"] = "wrist_pinch"
+     gripper_width, gripper_width_smooth (N,): 拇指尖-食指尖距離 [m] (無效幀 = NaN)
+     height_plane, height_plane_smooth (N,21): 關節到「該幀擬合的桌面平面」的距離 [m] = n·p + d (平面估計失敗 = NaN),
+                                               和平滑過的 table_height - y 不同, 手貼桌面時穿透較少
+  /gravity/ (深度圖中的桌面平面, egocap/gravity.py)
+     R_world_cam (N,3,3), pitch_deg (N,), roll_deg (N,), up_cam (N,3) 採用值,
+     up_cam_raw (N,3) 逐幀原始 (桌面: 失敗 = NaN), table_height (N,) 相機到桌面距離 [m], table_height_raw (失敗 = NaN),
+     plane_normal_cam (N,3) 逐幀桌面平面法向量 (朝上, 失敗 = NaN; 與 table_height_raw 合起來 = 該幀平面 n·x + d = 0, d = table_height_raw)
+     attrs source: table; mode: dynamic (逐幀) / median (固定為整段中位數) / 角度數字 (--camera-angle, 預設 median)
+     (04_slam.py 會改用 SLAM 位姿重寫為 source = slam (頭轉也正確), 原本的估計移到 /gravity/from_02)
+  /body/ (由頭 = 相機 + 雙手腕推算的上半身, egocap/body.py; 肩/肘為推算值)
+     joints_world (N,9,3), joints_cam (N,9,3); attrs: joint_names, bones, params
+     關節: head, neck, pelvis, left/right_shoulder, left/right_elbow, left/right_wrist
+  /head/ 頭部 (= 相機座標) 位姿 (N,4,4): T_world 水平座標 (只有旋轉, 平移 0), T_slam SLAM 世界座標 (有 /slam 時)
+座標系:
+  相機座標 (*_cam): OpenCV (x 右, y 下, z 前),原點為去畸變後的相機。
+  水平座標 (*_world): 原點同樣在相機,y 沿重力朝下,z 為光軸投影到水平面的方向 (yaw 跟著頭轉),
+                    x 右。桌面在 y = table_height,關節離桌面高度 = table_height - y。
+
+用法: python3 02_process.py [data/raw/<任務>/<session>] [--max-frames N] [--stride K]
+      python3 02_process.py --task BANANA "FORK AND CHOPSTICK"   # 指定任務資料夾下的所有 session
+      python3 02_process.py --all                              # data/raw 下所有 session (已有 results.h5 的略過)
+      python3 02_process.py BANANA/20261104_152457 BANANA/20261104_152324   # 指定幾個 session
+      python3 02_process.py --task BANANA --list               # 只列出會處理的 session
+      python3 02_process.py <session> --smooth-only   # 只重跑平滑 (水平座標會跟著更新)
+平滑座標: results.h5 已有 /slam (04_slam.py) 時在 SLAM 世界座標平滑 (扣掉頭部運動), 否則在相機座標;
+         04_slam.py 寫入 /slam 時會用同樣的參數自動在世界座標重跑一次 (--smooth-frame cam 強制相機座標)。
+      python3 02_process.py <session> --gravity-only  # 只重新估計相機角度 / 水平座標 (身體骨架跟著更新)
+      python3 02_process.py <session> --gravity-only --camera-angle 60       # 固定往下 60°
+      python3 02_process.py <session> --gravity-only --camera-angle dynamic  # 逐幀估計
+      python3 02_process.py <session> --body-only     # 只重算身體骨架 (例如改了 --shoulder-width)
+"""
+import argparse
+import csv
+import fcntl
+import json
+import os
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import cv2
+import h5py
+import numpy as np
+
+from egocap import PROCESSED_ROOT, RAW_ROOT, add_session_args, resolve_sessions, run_sessions, session_rel
+from egocap.calib import Undistorter, load_calib
+from egocap.constants import SIDES
+from egocap.body import BODY_BONES, BODY_JOINTS, BodyParams, body_from_wrists, params_dict
+from egocap.poses import write_poses
+from egocap.gravity import fixed_up, angles_from_up, estimate_up_sequence, rotation_cam_to_world
+from egocap.realsense import has_depth, open_depth
+from egocap.smoothing import KFParams, smooth_hand
+
+
+def read_timestamps(session: Path, n_frames: int, fps: float) -> np.ndarray:
+    path = session / "timestamps.csv"
+    if path.is_file():
+        with open(path) as f:
+            ts = np.array([float(r["t"]) for r in csv.DictReader(f)])
+        if len(ts) >= n_frames:
+            return ts[:n_frames]
+        if len(ts):  # 錄影結束時 VideoWriter 可能多寫幾幀 (沒有時間戳/深度), 以 timestamps.csv 為準, 與 04_slam.py 一致
+            print(f"[warn] timestamps.csv 只有 {len(ts)} 筆 < 影片 {n_frames} 幀, 只處理前 {len(ts)} 幀")
+            return ts
+    return np.arange(n_frames) / fps
+
+
+_HAND_MODEL = None
+
+
+def get_hand_model(yolo_conf: float):
+    """WiLoR + YOLO 只載入一次, 批次處理多個 session 時共用 (模型本身不含逐 session 狀態)。"""
+    global _HAND_MODEL
+    if _HAND_MODEL is None:
+        from egocap.hands import HandEstimator
+
+        print("載入 WiLoR ...")
+        _HAND_MODEL = HandEstimator(yolo_conf=yolo_conf)
+    return _HAND_MODEL
+
+
+def process(session: Path, out: Path, args):
+    from egocap.hands import SRC_NONE, align_hand, hand_is_sane
+
+    calib_path = session / "calib.json" if args.calib is None else args.calib
+    calib = load_calib(calib_path)
+    rotate_cw = args.rotate_cw
+    if rotate_cw is None:  # 預設沿用錄影時 (01 --rotate-cw) 記錄的方向; 舊 session 無此欄位 = 0
+        meta_path = session / "meta.json"
+        rotate_cw = json.loads(meta_path.read_text()).get("rotate_cw", 0) if meta_path.is_file() else 0
+    und = Undistorter(calib, alpha=args.alpha, rotate_cw=rotate_cw)
+    K = und.K
+    W, H = und.out_size
+
+    cap = cv2.VideoCapture(str(session / "video.mp4"))
+    n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    ts_all = read_timestamps(session, n_total, fps)
+    n_total = len(ts_all)
+    frame_idx = np.arange(0, n_total, args.stride)
+    if args.max_frames:
+        frame_idx = frame_idx[:args.max_frames]
+    N = len(frame_idx)
+    print(f"{session.name}: {n_total} 幀, 處理 {N} 幀 (stride {args.stride}), {W}x{H} (轉 {rotate_cw}°), f_new={K[0, 0]:.1f}")
+
+    if not has_depth(session):
+        raise SystemExit(f"{session} 沒有 depth.h5 (不是 RealSense 錄影, 不支援)")
+    rs_file = open_depth(session)
+    rs_depth = rs_file["depth"]
+    if len(rs_depth) < n_total:
+        print(f"[warn] depth.h5 只有 {len(rs_depth)} 幀 < 影片 {n_total} 幀, 之後的幀沒有深度")
+    hand_model = get_hand_model(args.yolo_conf)
+
+    out.mkdir(parents=True, exist_ok=True)
+    h5_path = out / "results.h5"
+    tmp_path = out / "results.h5.partial"  # 寫完才改名,中途失敗不會破壞既有的 results.h5
+    f = h5py.File(tmp_path, "w")
+    f.attrs["calib"] = json.dumps({k: calib[k] for k in calib if k not in ("K", "D", "size")})
+    f.attrs["alpha"] = args.alpha
+    f.attrs["rotate_cw"] = rotate_cw
+    f.attrs["session"] = str(session)
+    f.attrs["depth_source"] = "realsense"
+    f["K"] = K
+    f["resolution"] = [W, H]
+    f["frame_idx"] = frame_idx
+    f["timestamps"] = ts_all[frame_idx]
+    dset_depth = f.create_dataset("depth", (N, H, W), maxshape=(None, H, W), dtype=np.uint16,
+                                  chunks=(1, H, W), compression="gzip", compression_opts=4)
+    buf = {s: {"joints_cam": np.full((N, 21, 3), np.nan, np.float32),
+               "joints_cam_rigid": np.full((N, 21, 3), np.nan, np.float32),
+               "kp2d": np.full((N, 21, 2), np.nan, np.float32),
+               "conf": np.zeros(N, np.float32),
+               "valid": np.zeros(N, bool),
+               "source": np.zeros(N, np.uint8),
+               "n_depth": np.zeros(N, np.uint8),
+               "reproj_px": np.full(N, np.nan, np.float32),
+               "global_orient": np.full((N, 1, 3, 3), np.nan, np.float32),
+               "hand_pose": np.full((N, 15, 3, 3), np.nan, np.float32),
+               "betas": np.full((N, 10), np.nan, np.float32)} for s in SIDES}
+
+    t_start = time.time()
+    cur = n_done = 0
+    try:
+        for i, fi in enumerate(frame_idx):
+            while cur < fi:  # 跳過 stride 之間的幀
+                cap.grab()
+                cur += 1
+            ok, raw = cap.read()
+            cur += 1
+            if not ok:
+                print(f"[warn] 讀取第 {fi} 幀失敗,提前結束")
+                break
+            bgr = und(raw)
+
+            depth_mm = und(rs_depth[fi], cv2.INTER_NEAREST) if fi < len(rs_depth) else np.zeros((H, W), np.uint16)
+            dset_depth[i] = depth_mm
+            depth = depth_mm.astype(np.float32) / 1000.0
+
+            for side, det in hand_model(bgr, K).items():
+                b = buf[side]
+                b["kp2d"][i] = det.kp2d
+                b["conf"][i] = det.conf
+                b["global_orient"][i] = det.global_orient
+                b["hand_pose"][i] = det.hand_pose
+                b["betas"][i] = det.betas
+                al = align_hand(det, depth, K, z_max=args.max_depth, reproject=not args.no_reproject)
+                b["source"][i] = al.source
+                b["n_depth"][i] = al.n_depth
+                b["reproj_px"][i] = al.reproj_px
+                if hand_is_sane(al.joints):
+                    b["joints_cam"][i] = al.joints
+                    b["joints_cam_rigid"][i] = al.joints_rigid
+                    b["valid"][i] = True
+                else:
+                    b["source"][i] = SRC_NONE
+            n_done = i + 1
+
+            if (i + 1) % 30 == 0 or i + 1 == N:
+                el = time.time() - t_start
+                rate = {s: int(buf[s]["valid"][:i + 1].sum()) for s in SIDES}
+                print(f"  {i + 1}/{N}  {(i + 1) / el:.2f} fps  有效 L={rate['left']} R={rate['right']}")
+    finally:  # 中斷 (Ctrl+C) 或讀檔失敗時也保留已處理的部分
+        cap.release()
+        rs_file.close()
+        N = n_done
+        for side in SIDES:
+            g = f.create_group(f"hands/{side}")
+            for k, v in buf[side].items():
+                g.create_dataset(k, data=v[:N])
+        if N < len(frame_idx):  # 提前結束: 截斷資料
+            dset_depth.resize(N, axis=0)
+            for k in ("frame_idx", "timestamps"):
+                data = f[k][:N]
+                del f[k]
+                f[k] = data
+        f.close()
+        os.replace(tmp_path, h5_path)
+
+    print(f"完成 {N} 幀, {time.time() - t_start:.1f}s -> {h5_path}")
+    for side in SIDES:
+        b = buf[side]
+        v = b["valid"][:N]
+        if v.any():
+            src = b["source"][:N][v]
+            print(f"  {side:5s}: 有效 {v.sum()}/{N}, Depth 對齊 {np.sum(src == 1)}, "
+                  f"WiLoR fallback {np.sum(src == 2)}, 剛體重投影誤差 {np.nanmean(b['reproj_px'][:N][v]):.2f} px, "
+                  f"wrist z 中位數 {np.median(b['joints_cam'][:N][v][:, 0, 2]):.3f} m")
+    return h5_path
+
+
+def run_smoothing(h5_path: Path, p: KFParams, frame="auto"):
+    """手部 KF/RTS 平滑。frame: auto = 有 /slam 位姿時在 SLAM 世界座標 (扣掉頭部運動), 否則相機座標; cam = 相機座標。"""
+    with h5py.File(h5_path, "r+") as f:
+        ts = f["timestamps"][:].astype(np.float64)
+        T = None
+        if frame == "auto" and "slam/T_world_cam" in f:
+            T = f["slam/T_world_cam"][:].astype(np.float64)
+            T[~f["slam/valid"][:]] = np.nan
+        hands = f["hands"]
+        hands.attrs["smooth_params"] = json.dumps(asdict(p))
+        hands.attrs["smooth_frame"] = "world" if T is not None else "cam"
+        hands.attrs["smooth_frame_request"] = frame  # 04_slam.py 只在 auto 時自動改用世界座標重跑
+        for side in SIDES:
+            g = f[f"hands/{side}"]
+            J = g["joints_cam"][:].astype(np.float64)
+            valid, conf = g["valid"][:], g["conf"][:]
+            Js, ok, status, in_world = smooth_hand(ts, J, valid, conf, p, T)
+            out = {"joints_cam_smooth": Js.astype(np.float32), "smooth_valid": ok,
+                   "smooth_status": status, "smooth_in_world": in_world}
+            if T is not None:  # 04_slam.py 的 joints_slam_smooth 跟著更新
+                out["joints_slam_smooth"] = (np.einsum("nij,nkj->nki", T[:, :3, :3], Js)
+                                             + T[:, None, :3, 3]).astype(np.float32)
+            for k, v in out.items():
+                if k in g:
+                    del g[k]
+                g[k] = v
+            where = f", 世界座標 {in_world.sum()} 幀 (其餘相機座標)" if T is not None else " (相機座標)"
+            print(f"[smooth] {side:5s}: {ok.sum()} 幀有平滑結果 (原始有效 {valid.sum()}){where}")
+
+
+def replace_dataset(g, name, data, **kw):
+    if name in g:
+        del g[name]
+    g.create_dataset(name, data=data, **kw)
+
+
+def parse_camera_angle(v: str):
+    if v in ("median", "dynamic"):
+        return v
+    try:
+        return float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("須為 median、dynamic 或角度數字 (例如 60)")
+
+
+def estimate_gravity(h5_path: Path, pitch_prior: float, smooth: int, mode="median"):
+    """由每幀深度的桌面平面估計相機 pitch/roll,寫入 /gravity。
+    mode: "median" = 固定為整段估計的中位數 (逐幀雜訊大), "dynamic" = 逐幀, 數字 = 固定往下傾該角度 (roll 0)。
+    固定模式下 table_height 也固定為中位數。之後 04_slam.py 會用 SLAM 位姿改寫成逐幀正確的角度。
+    """
+    src = "table"
+    with h5py.File(h5_path, "r+") as f:
+        K, depth = f["K"][:], f["depth"]
+        up_raw, up_s, table_d = estimate_up_sequence(
+            (depth[i] for i in range(len(depth))), K, pitch_prior=pitch_prior, smooth=smooth, max_angle_deg=30.0)
+        table_raw = table_d
+        plane_n = up_raw  # 逐幀桌面平面法向量
+        if mode != "dynamic":
+            up_s = np.tile(fixed_up(up_raw, None if mode == "median" else mode, pitch_prior), (len(up_s), 1))
+            # 固定角度時桌面距離也取中位數 (平面距離與角度一起估計,逐幀值同樣有雜訊)
+            table_d = np.full_like(table_raw, np.nanmedian(table_raw))
+        ang = np.array([angles_from_up(u) for u in up_s])
+        if "gravity" in f:  # 含 04_slam.py 改寫的 SLAM 版本 (/gravity/from_02 等), 整組重寫
+            del f["gravity"]
+        g = f.require_group("gravity")
+        has_slam = "slam/T_world_cam" in f
+        g.attrs["method"] = "RANSAC 桌面平面 (深度圖), 滑動中位數平滑"
+        g.attrs["source"] = src
+        g.attrs["mode"] = str(mode)
+        g.attrs["pitch_prior_deg"] = pitch_prior
+        g.attrs["smooth_frames"] = smooth
+        data = {"up_cam_raw": up_raw, "up_cam": up_s, "table_height": table_d, "table_height_raw": table_raw,
+                "R_world_cam": np.stack([rotation_cam_to_world(u) for u in up_s]),
+                "pitch_deg": ang[:, 0], "roll_deg": ang[:, 1], "plane_normal_cam": plane_n}
+        for k, v in data.items():
+            replace_dataset(g, k, v.astype(np.float32))
+    ang_raw = np.array([angles_from_up(u) for u in up_raw if np.isfinite(u).all()])
+    label = {"median": "固定 (整段中位數)", "dynamic": "逐幀"}.get(mode, f"固定 {mode}°")
+    print(f"[gravity] 相機角度 (桌面平面, {label}): pitch {np.median(ang[:, 0]):.1f}°, roll {np.median(ang[:, 1]):.1f}° "
+          f"(逐幀 pitch std {ang_raw[:, 0].std():.1f}°, roll std {ang_raw[:, 1].std():.1f}°), "
+          f"相機距桌面 {np.nanmedian(table_raw):.2f} m, 桌面估計失敗 {np.isnan(table_raw).mean():.0%}")
+    if has_slam:
+        print("[gravity] results.h5 已有 /slam: 執行 python3 04_slam.py <session> --merge-only 改用 SLAM 位姿的逐幀相機角度")
+
+
+def apply_gravity(h5_path: Path):
+    """把相機座標的關節轉到水平座標 (joints_world*)。"""
+    with h5py.File(h5_path, "r+") as f:
+        R = f["gravity/R_world_cam"][:].astype(np.float64)
+        for side in SIDES:
+            g = f[f"hands/{side}"]
+            for src, dst in (("joints_cam", "joints_world"), ("joints_cam_smooth", "joints_world_smooth")):
+                if src in g:
+                    replace_dataset(g, dst, np.einsum("nij,nkj->nki", R, g[src][:]).astype(np.float32))
+    print("[gravity] 已寫入 hands/*/joints_world*")
+
+
+def apply_hand_height(h5_path: Path):
+    """關節到「該幀擬合的桌面平面」的距離 -> hands/*/height_plane*。平面 = (plane_normal_cam, table_height_raw)。
+    舊的 results.h5 沒有 plane_normal_cam 時, 由 up_cam_table (舊 IMU 模式) 或 up_cam_raw (桌面模式) 取得。"""
+    with h5py.File(h5_path, "r+") as f:
+        g = f["gravity"]
+        if "plane_normal_cam" in g:
+            n = g["plane_normal_cam"][:]
+        elif "up_cam_table" in g:
+            n = g["up_cam_table"][:]
+        elif g.attrs.get("source") == "table":
+            n = g["up_cam_raw"][:]
+        else:
+            print("[height] 找不到逐幀桌面平面法向量, 略過 height_plane (請重跑 --gravity-only)")
+            return
+        d = g["table_height_raw"][:].astype(np.float64)
+        n = n.astype(np.float64)
+        for side in SIDES:
+            h = f[f"hands/{side}"]
+            for src, dst in (("joints_cam", "height_plane"), ("joints_cam_smooth", "height_plane_smooth")):
+                if src in h:
+                    replace_dataset(h, dst, (np.einsum("nkj,nj->nk", h[src][:], n) + d[:, None]).astype(np.float32))
+    print("[height] 已寫入 hands/*/height_plane*")
+
+
+def compute_body(h5_path: Path, bp: BodyParams):
+    """由頭 (相機) + 手腕推算上半身,寫入 /body。手腕優先用平滑結果,沒有則用原始結果。"""
+    with h5py.File(h5_path, "r+") as f:
+        R = f["gravity/R_world_cam"][:].astype(np.float64)
+        wrists = {}
+        for side in SIDES:
+            g = f[f"hands/{side}"]
+            w = np.full((len(R), 3), np.nan)
+            if "joints_world" in g:
+                ok = g["valid"][:]
+                w[ok] = g["joints_world"][:][ok, 0]
+            if "joints_world_smooth" in g:
+                ok = g["smooth_valid"][:]
+                w[ok] = g["joints_world_smooth"][:][ok, 0]
+            wrists[side] = w
+        B = body_from_wrists(wrists, bp)
+        b = f.require_group("body")
+        b.attrs["joint_names"] = BODY_JOINTS
+        b.attrs["bones"] = np.array(BODY_BONES)
+        b.attrs["params"] = json.dumps(params_dict(bp))
+        b.attrs["note"] = "頭 = 相機; 頸/肩/骨盆以固定人體尺寸推算 (軀幹直立、朝向同頭); 手肘為 IK 推算值"
+        replace_dataset(b, "joints_world", B.astype(np.float32))
+        replace_dataset(b, "joints_cam", np.einsum("nji,nkj->nki", R, B).astype(np.float32))  # R^T @ p
+    n_arm = {s: int(np.isfinite(wrists[s]).all(1).sum()) for s in SIDES}
+    print(f"[body] 已寫入 /body (手肘有解: L={n_arm['left']} R={n_arm['right']} / {len(R)} 幀)")
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)  # 導向檔案 (| tee / > log) 時也逐行輸出進度
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_session_args(ap, RAW_ROOT, "data/raw")
+    ap.add_argument("--calib", type=Path, help="覆寫 session 內的 calib.json")
+    ap.add_argument("--out-root", type=Path, default=PROCESSED_ROOT,
+                    help="輸出 = <out-root>/<相對 data/raw 的路徑>, 例如 data/processed/BANANA/<session>")
+    ap.add_argument("--max-frames", type=int)
+    ap.add_argument("--stride", type=int, default=1)
+    ap.add_argument("--alpha", type=float, default=0.0, help="去畸變裁切: 0 = 無黑邊, 1 = 保留全部像素")
+    ap.add_argument("--rotate-cw", type=int, choices=[0, 90, 180, 270],
+                    help="去畸變後順時鐘旋轉角度 (預設取 session meta.json 的 rotate_cw)")
+    ap.add_argument("--yolo-conf", type=float, default=0.4)
+    ap.add_argument("--max-depth", type=float, default=2.0, help="手部對齊採用的最大深度 [m]")
+    ap.add_argument("--no-reproject", action="store_true", help="不以 2D 反投影修正關節 x/y (純剛體平移)")
+    ap.add_argument("--redo", action="store_true", help="已有 results.h5 也重跑")
+    sm = ap.add_argument_group("時序平滑")
+    sm.add_argument("--no-smooth", action="store_true")
+    sm.add_argument("--smooth-only", action="store_true", help="只對既有 results.h5 重跑平滑")
+    sm.add_argument("--causal", action="store_true", help="只用前向 KF (不做 RTS)")
+    sm.add_argument("--no-bone-lock", action="store_true")
+    sm.add_argument("--q-wrist", type=float, default=KFParams.q_wrist)
+    sm.add_argument("--q-joint", type=float, default=KFParams.q_joint)
+    sm.add_argument("--sigma-xy", type=float, default=KFParams.sigma_xy)
+    sm.add_argument("--sigma-z", type=float, default=KFParams.sigma_z)
+    sm.add_argument("--max-gap", type=float, default=KFParams.max_gap)
+    sm.add_argument("--smooth-frame", choices=["auto", "cam"], default="auto",
+                    help="auto = 有 /slam 位姿 (04_slam.py) 時在世界座標平滑 (扣掉頭部運動); cam = 一律相機座標")
+    gv = ap.add_argument_group("相機角度 / 水平座標")
+    gv.add_argument("--no-gravity", action="store_true")
+    gv.add_argument("--gravity-only", action="store_true", help="只對既有 results.h5 重新估計相機角度")
+    gv.add_argument("--pitch-prior", type=float, default=45.0,
+                    help="估計桌面時的預期傾角 (只接受與其相差 30° 以內的水平面)")
+    gv.add_argument("--camera-angle", type=parse_camera_angle, default="median",
+                    metavar="{median,dynamic,DEG}",
+                    help="median (預設) = 固定為整段估計的中位數; dynamic = 逐幀估計; 數字 = 固定往下傾該角度, 例如 60 "
+                         "(04_slam.py 之後會改用 SLAM 位姿的逐幀角度)")
+    gv.add_argument("--angle-smooth", type=int, default=15, help="dynamic 模式的角度滑動中位數視窗 [幀]")
+    bd = ap.add_argument_group("身體骨架 (推算)")
+    bd.add_argument("--no-body", action="store_true")
+    bd.add_argument("--body-only", action="store_true", help="只對既有 results.h5 重算身體骨架")
+    bd.add_argument("--shoulder-width", type=float, default=BodyParams.shoulder_width, help="[m]")
+    bd.add_argument("--upper-arm", type=float, default=BodyParams.upper_arm, help="上臂長 [m]")
+    bd.add_argument("--forearm", type=float, default=BodyParams.forearm, help="前臂長 (肘到腕) [m]")
+    bd.add_argument("--neck-down", type=float, default=BodyParams.neck_down, help="相機到頸根的垂直距離 [m]")
+    bd.add_argument("--neck-back", type=float, default=BodyParams.neck_back, help="頸根在相機後方的距離 [m]")
+    args = ap.parse_args()
+
+    sessions = resolve_sessions(args, RAW_ROOT, "video.mp4")
+    batch = len(sessions) > 1
+    run_sessions(sessions, RAW_ROOT, lambda s: run_one(s, args, batch), args.list, args.stop_on_error)
+
+
+def run_one(session: Path, args, batch: bool = False):
+    out = args.out_root / session_rel(session, RAW_ROOT)
+    h5_path = out / "results.h5"
+    only = args.smooth_only or args.gravity_only or args.body_only
+    if batch and not only and h5_path.exists() and not args.redo:
+        print(f"{h5_path} 已存在, 略過 (--redo 重跑)")
+        return
+
+    # 同一 session 只允許一個 02_process 執行: HDF5 以 "w" 開檔時會先清空檔案才嘗試上鎖,
+    # 兩個程式同時寫會把結果檔弄壞
+    out.mkdir(parents=True, exist_ok=True)
+    lock = open(out / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"{session.name} 正在被另一個 02_process.py 處理中,請等它結束")
+    try:
+        _run_one(session, out, h5_path, args)
+    finally:
+        lock.close()
+
+
+def _run_one(session: Path, out: Path, h5_path: Path, args):
+    only = args.smooth_only or args.gravity_only or args.body_only
+    if not only:
+        if h5_path.exists() and not args.redo:
+            raise SystemExit(f"{h5_path} 已存在 (--redo 重跑, --smooth-only 只重跑平滑)")
+        process(session, out, args)
+    elif not h5_path.exists():
+        raise SystemExit(f"找不到 {h5_path}")
+
+    if not args.no_smooth and not (args.gravity_only or args.body_only):
+        p = KFParams(q_wrist=args.q_wrist, q_joint=args.q_joint, sigma_xy=args.sigma_xy,
+                     sigma_z=args.sigma_z, max_gap=args.max_gap, causal=args.causal,
+                     bone_lock=not args.no_bone_lock)
+        run_smoothing(h5_path, p, args.smooth_frame)
+
+    if not args.no_gravity and not args.body_only:
+        with h5py.File(h5_path, "r") as f:
+            has_gravity = "gravity/R_world_cam" in f
+        if args.gravity_only or not args.smooth_only or not has_gravity:
+            estimate_gravity(h5_path, args.pitch_prior, args.angle_smooth, args.camera_angle)
+        apply_gravity(h5_path)
+        apply_hand_height(h5_path)
+
+    if not args.no_body:
+        with h5py.File(h5_path, "r") as f:
+            has_gravity = "gravity/R_world_cam" in f
+        if has_gravity:
+            compute_body(h5_path, BodyParams(shoulder_width=args.shoulder_width, upper_arm=args.upper_arm,
+                                             forearm=args.forearm, neck_down=args.neck_down,
+                                             neck_back=args.neck_back))
+        else:
+            print("[body] 沒有 /gravity (--no-gravity?),略過身體骨架")
+
+    write_poses(h5_path)
+
+
+if __name__ == "__main__":
+    main()

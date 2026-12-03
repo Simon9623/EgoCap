@@ -1,0 +1,88 @@
+diff -ruN a/include/System.h b/include/System.h
+--- a/include/System.h	2026-10-29 09:42:14.198500020 +0800
++++ b/include/System.h	2026-10-29 09:42:38.498007071 +0800
+@@ -171,6 +171,20 @@
+     // 所以 IMU 初始化後世界座標的 z 軸與重力方向相反 (z 朝上)。另存該 map 的地圖點。
+     void SaveTrajectoryEgoCap(const string &filename, const string &mapPointsFilename);
+ 
++    // EgoCap: Shutdown() 不會等後端, 這裡等 LocalMapping / LoopClosing 結束且 loop closing 後的全域 BA 跑完。
++    // 回傳 false = timeoutSec 內沒結束。
++    bool WaitForBackendEgoCap(double timeoutSec);
++
++    // EgoCap: 每一幀 (同 SaveTrajectoryEgoCap) 的 Tcw 與參考 keyframe (最終最佳化後); 不在最大 map 的幀 ok = false。
++    struct FramePoseEgoCap
++    {
++        double t;
++        bool ok;
++        Sophus::SE3f Tcw;
++        KeyFrame* pRefKF;
++    };
++    vector<FramePoseEgoCap> GetFramePosesEgoCap();
++
+     // TODO: Save/Load functions
+     // SaveMap(const string &filename);
+     // LoadMap(const string &filename);
+diff -ruN a/src/System.cc b/src/System.cc
+--- a/src/System.cc	2026-10-29 09:42:14.199499835 +0800
++++ b/src/System.cc	2026-10-29 09:42:38.498007071 +0800
+@@ -1385,6 +1385,60 @@
+     fp.close();
+ }
+ 
++bool System::WaitForBackendEgoCap(double timeoutSec)
++{
++    auto t0 = std::chrono::steady_clock::now();
++    while(!mpLocalMapper->isFinished() || !mpLoopCloser->isFinished() || mpLoopCloser->isRunningGBA())
++    {
++        if(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeoutSec)
++            return false;
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    return true;
++}
++
++vector<System::FramePoseEgoCap> System::GetFramePosesEgoCap()
++{
++    vector<Map*> vpMaps = mpAtlas->GetAllMaps();
++    size_t numMaxKFs = 0;
++    Map* pBiggerMap = nullptr;
++    for(Map* pMap : vpMaps)
++    {
++        if(pMap->GetAllKeyFrames().size() > numMaxKFs)
++        {
++            numMaxKFs = pMap->GetAllKeyFrames().size();
++            pBiggerMap = pMap;
++        }
++    }
++
++    vector<FramePoseEgoCap> out;
++    list<ORB_SLAM3::KeyFrame*>::iterator lRit = mpTracker->mlpReferences.begin();
++    list<double>::iterator lT = mpTracker->mlFrameTimes.begin();
++    list<bool>::iterator lbL = mpTracker->mlbLost.begin();
++    for(auto lit=mpTracker->mlRelativeFramePoses.begin(), lend=mpTracker->mlRelativeFramePoses.end();
++        lit!=lend; lit++, lRit++, lT++, lbL++)
++    {
++        KeyFrame* pKF = *lRit;
++        Sophus::SE3f Trw;
++        bool ok = !(*lbL) && pKF && pBiggerMap;
++        while(ok && pKF->isBad())
++        {
++            Trw = Trw * pKF->mTcp;
++            pKF = pKF->GetParent();
++            ok = pKF != nullptr;
++        }
++        ok = ok && pKF->GetMap() == pBiggerMap;
++        FramePoseEgoCap fp;
++        fp.t = *lT;
++        fp.ok = ok;
++        fp.pRefKF = ok ? pKF : nullptr;
++        if(ok)
++            fp.Tcw = (*lit) * Trw * pKF->GetPose();
++        out.push_back(fp);
++    }
++    return out;
++}
++
+ int System::GetTrackingState()
+ {
+     unique_lock<mutex> lock(mMutexState);
