@@ -152,11 +152,24 @@ def write_imu_csv(session: Path, out: Path, t_end: float) -> dict | None:
         return None
     with open(raw) as fh:
         header = fh.readline().strip()
-    if header != "t,sensor,x,y,z" or not isinstance(meta, dict) or "T_imu_color" not in meta:
+    calib = json.loads((session / "calib.json").read_text()) if (session / "calib.json").is_file() else {}
+    if header.startswith("sensor,t,") and "T_color_imu" in calib:
+        # 另一版錄影程式 (Windows): sensor = gyro / accel 字串, t 與 timestamps.csv 同時間軸,
+        # 外參在 calib.json 的 T_color_imu (p_color = T @ p_imu)
+        cols = header.split(",")
+        it, ix = cols.index("t"), cols.index("x")
+        sid = {"gyro": 0.0, "accel": 1.0}
+        rows = [ln.split(",") for ln in raw.read_text().splitlines()[1:] if ln]
+        a = np.array([[float(r[it]), sid[r[0]], float(r[ix]), float(r[ix + 1]), float(r[ix + 2])]
+                      for r in rows if r[0] in sid], np.float64).reshape(-1, 5)
+        a = a[np.argsort(a[:, 0], kind="stable")]
+        meta = {"T_imu_color": np.linalg.inv(np.asarray(calib["T_color_imu"], np.float64)).tolist()}
+    elif header != "t,sensor,x,y,z" or not isinstance(meta, dict) or "T_imu_color" not in meta:
         # 2026-10-30 之前 (舊 VIO 版) 錄的 imu.csv 格式不同, 照舊忽略
         print(f"[imu] {raw.name} 是舊格式 (header {header!r}) 或 meta.json 沒有 imu.T_imu_color, 不用 IMU")
         return None
-    a = np.loadtxt(raw, delimiter=",", skiprows=1, ndmin=2)
+    else:
+        a = np.loadtxt(raw, delimiter=",", skiprows=1, ndmin=2)
     g, acc = a[a[:, 1] == 0], a[a[:, 1] == 1]
     if len(g) < 100 or len(acc) < 20:
         print(f"[imu] imu.csv 樣本太少 (陀螺儀 {len(g)}, 加速度計 {len(acc)}), 不用 IMU")

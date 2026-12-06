@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
-"""Step 2: 離線處理 video.mp4 -> 去畸變 -> 深度 -> WiLoR 手部 -> metric 對齊 -> 平滑。
+"""Step 2: 離線處理 video.mp4 -> 去畸變 -> 深度 -> 手部 (ViDiHand2 / WiLoR) -> metric 對齊 -> 平滑。
+
+手部模型 (--hand-model):
+  vidihand (預設) ViDiHand2 整段影片重建手形與位置 (時序一致, 遮擋時也有估計), 每手的 metric 尺度再用 RealSense 深度表面
+           逐段校正: 每幀以關節投影點的深度表面 (+ skin_offset) 量手的距離比例 (MAD 剔除), 每段連續軌跡內取滑動中位數
+           (--scale-window 秒); --scale-mode hybrid (預設) 手的大小同 person, 再以滑動中位數逐段沿手心射線平移到深度距離
+           (深度貼 RGB-D, 2D 偏約 1 px); person = 整段 session 一個手部大小倍率 (所有幀深度比例中位數, 兩手共用),
+           以相機原點縮放: 2D 投影不變、手的大小固定且隨人自動估計 (不需量手長; 逐幀距離跟著模型, 深度只定平均);
+           distance = 模型手形大小不變、整隻手沿手心射線平移到逐段深度距離 (2D 會偏);
+           uniform = 逐段以相機原點等比縮放 (2D 投影不變但手的大小逐段變); 之後照原流程 KF/RTS 平滑 + 骨長鎖定。
+           --scale-only 只重跑尺度校正 (不重跑模型, 平滑 / 水平座標跟著更新)。需要 ViDiHand/ 與 CUDA (權重約 6 GB)。
+  wilor    逐幀 WiLoR + 深度定 wrist 平移 (舊流程)
 
 深度 = RealSense D435F 硬體深度 (01_record.py 錄的 depth.h5, 讀取時對齊到彩色, 見 egocap/realsense.py open_depth)。
 輸出 data/processed/<session>/results.h5:
-  attrs: calib (JSON), alpha, session, depth_source (realsense)
+  attrs: calib (JSON), alpha, session, depth_source (realsense), hand_model (vidihand_v2 / wilor)
   /K (3,3) 去畸變內參, /resolution, /frame_idx (N,), /timestamps (N,) [s]
   /depth (N,H,W) uint16 [mm] (RealSense: 0 = 無深度, 例如 < 0.2 m、反光、遮擋邊緣)
   /hands/{left,right}/
      joints_cam (N,21,3) [m] (x/y 經 2D 反投影修正), joints_cam_rigid (未修正), kp2d (N,21,2), conf, valid, source, n_depth, reproj_px,
      global_orient, hand_pose, betas,
+     (vidihand) joints_cam_model (N,21,3) ViDiHand2 原始輸出 (單目尺度), model_valid, scale_raw (N,) 逐幀深度比例 (NaN = 量不到),
+                scale (N,) 採用的滑動中位數距離比例; joints_cam = joints_cam_rigid = apply_scale(joints_cam_model, scale)
+                (distance: 沿關節重心射線平移到 scale 倍距離; uniform: scale * joints_cam_model);
+                reproj_px = 校正後投影回影像與 kp2d (模型的 2D) 的平均誤差 (uniform 恆為 0);
+                source 1 = 尺度來自深度, 2 = 整段沒有深度 (保留模型尺度); n_depth = 該幀參與比例的關節數;
+                attrs (hands 群組): hand_model, scale_params (JSON)
      joints_cam_smooth (N,21,3), smooth_valid, smooth_status (N,21), smooth_in_world (N,) 該幀是否在 SLAM 世界座標平滑
      attrs (hands 群組): smooth_params (KFParams JSON), smooth_frame (world / cam)
      joints_world, joints_world_smooth (N,21,3): 上兩者轉到水平座標 (R_world_cam @ p)
@@ -40,6 +57,8 @@
       python3 02_process.py BANANA/20261104_152457 BANANA/20261104_152324   # 指定幾個 session
       python3 02_process.py --task BANANA --list               # 只列出會處理的 session
       python3 02_process.py <session> --smooth-only   # 只重跑平滑 (水平座標會跟著更新)
+      python3 02_process.py <session> --scale-only --scale-window 2   # 只重跑 ViDiHand2 的深度尺度校正 (+ 平滑)
+      python3 02_process.py <session> --hand-model wilor              # 舊的逐幀 WiLoR 流程
 平滑座標: results.h5 已有 /slam (04_slam.py) 時在 SLAM 世界座標平滑 (扣掉頭部運動), 否則在相機座標;
          04_slam.py 寫入 /slam 時會用同樣的參數自動在世界座標重跑一次 (--smooth-frame cam 強制相機座標)。
       python3 02_process.py <session> --gravity-only  # 只重新估計相機角度 / 水平座標 (身體骨架跟著更新)
@@ -87,19 +106,27 @@ def read_timestamps(session: Path, n_frames: int, fps: float) -> np.ndarray:
 _HAND_MODEL = None
 
 
-def get_hand_model(yolo_conf: float):
-    """WiLoR + YOLO 只載入一次, 批次處理多個 session 時共用 (模型本身不含逐 session 狀態)。"""
+def get_hand_model(args):
+    """手部模型只載入一次, 批次處理多個 session 時共用 (模型本身不含逐 session 狀態)。"""
     global _HAND_MODEL
     if _HAND_MODEL is None:
-        from egocap.hands import HandEstimator
+        if args.hand_model == "vidihand":
+            from egocap.hands import VidiHandEstimator
 
-        print("載入 WiLoR ...")
-        _HAND_MODEL = HandEstimator(yolo_conf=yolo_conf)
+            print("載入 ViDiHand2 ...")
+            _HAND_MODEL = VidiHandEstimator(resize=args.vidihand_resize)
+        else:
+            from egocap.hands import HandEstimator
+
+            print("載入 WiLoR ...")
+            _HAND_MODEL = HandEstimator(yolo_conf=args.yolo_conf)
     return _HAND_MODEL
 
 
 def process(session: Path, out: Path, args):
-    from egocap.hands import SRC_NONE, align_hand, hand_is_sane
+    from egocap.hands import SRC_NONE, align_hand, hand_is_sane, project
+
+    vidihand = args.hand_model == "vidihand"
 
     calib_path = session / "calib.json" if args.calib is None else args.calib
     calib = load_calib(calib_path)
@@ -128,7 +155,8 @@ def process(session: Path, out: Path, args):
     rs_depth = rs_file["depth"]
     if len(rs_depth) < n_total:
         print(f"[warn] depth.h5 只有 {len(rs_depth)} 幀 < 影片 {n_total} 幀, 之後的幀沒有深度")
-    hand_model = get_hand_model(args.yolo_conf)
+    hand_model = get_hand_model(args)
+    rgb_frames = np.empty((N, H, W, 3), np.uint8) if vidihand else None  # ViDiHand2 一次吃整段影片
 
     out.mkdir(parents=True, exist_ok=True)
     h5_path = out / "results.h5"
@@ -139,6 +167,7 @@ def process(session: Path, out: Path, args):
     f.attrs["rotate_cw"] = rotate_cw
     f.attrs["session"] = str(session)
     f.attrs["depth_source"] = "realsense"
+    f.attrs["hand_model"] = "vidihand_v2" if vidihand else "wilor"
     f["K"] = K
     f["resolution"] = [W, H]
     f["frame_idx"] = frame_idx
@@ -156,6 +185,10 @@ def process(session: Path, out: Path, args):
                "global_orient": np.full((N, 1, 3, 3), np.nan, np.float32),
                "hand_pose": np.full((N, 15, 3, 3), np.nan, np.float32),
                "betas": np.full((N, 10), np.nan, np.float32)} for s in SIDES}
+    if vidihand:
+        for s in SIDES:
+            buf[s]["joints_cam_model"] = np.full((N, 21, 3), np.nan, np.float32)
+            buf[s]["model_valid"] = np.zeros(N, bool)
 
     t_start = time.time()
     cur = n_done = 0
@@ -174,6 +207,12 @@ def process(session: Path, out: Path, args):
             depth_mm = und(rs_depth[fi], cv2.INTER_NEAREST) if fi < len(rs_depth) else np.zeros((H, W), np.uint16)
             dset_depth[i] = depth_mm
             depth = depth_mm.astype(np.float32) / 1000.0
+            if vidihand:
+                rgb_frames[i] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                n_done = i + 1
+                if (i + 1) % 300 == 0 or i + 1 == N:
+                    print(f"  讀取影格 {i + 1}/{N}")
+                continue
 
             for side, det in hand_model(bgr, K).items():
                 b = buf[side]
@@ -182,7 +221,8 @@ def process(session: Path, out: Path, args):
                 b["global_orient"][i] = det.global_orient
                 b["hand_pose"][i] = det.hand_pose
                 b["betas"][i] = det.betas
-                al = align_hand(det, depth, K, z_max=args.max_depth, reproject=not args.no_reproject)
+                al = align_hand(det, depth, K, skin_offset=args.skin_offset, z_max=args.max_depth,
+                                reproject=not args.no_reproject)
                 b["source"][i] = al.source
                 b["n_depth"][i] = al.n_depth
                 b["reproj_px"][i] = al.reproj_px
@@ -198,6 +238,23 @@ def process(session: Path, out: Path, args):
                 el = time.time() - t_start
                 rate = {s: int(buf[s]["valid"][:i + 1].sum()) for s in SIDES}
                 print(f"  {i + 1}/{N}  {(i + 1) / el:.2f} fps  有效 L={rate['left']} R={rate['right']}")
+
+        if vidihand and n_done >= 2:
+            ts = ts_all[frame_idx[:n_done]]
+            fps_eff = 1.0 / float(np.median(np.diff(ts))) if n_done > 1 else fps / args.stride
+            print(f"ViDiHand2: {n_done} 幀 @ {fps_eff:.1f} fps ...")
+            pred = hand_model(rgb_frames[:n_done], K, fps_eff)
+            for side in SIDES:
+                b, d = buf[side], pred[side]
+                b["joints_cam_model"][:n_done] = d["joints"]
+                b["model_valid"][:n_done] = d["valid"]
+                b["conf"][:n_done] = d["conf"]
+                for k in ("global_orient", "hand_pose", "betas"):
+                    if k in d:
+                        b[k][:n_done] = d[k]
+                ok = d["valid"]
+                b["kp2d"][:n_done][ok] = np.stack([project(P, K) for P in d["joints"][ok]]) if ok.any() else 0
+            del rgb_frames
     finally:  # 中斷 (Ctrl+C) 或讀檔失敗時也保留已處理的部分
         cap.release()
         rs_file.close()
@@ -216,6 +273,8 @@ def process(session: Path, out: Path, args):
         os.replace(tmp_path, h5_path)
 
     print(f"完成 {N} 幀, {time.time() - t_start:.1f}s -> {h5_path}")
+    if vidihand:  # metric 尺度 + 統計在 apply_depth_scale
+        return h5_path
     for side in SIDES:
         b = buf[side]
         v = b["valid"][:N]
@@ -225,6 +284,85 @@ def process(session: Path, out: Path, args):
                   f"WiLoR fallback {np.sum(src == 2)}, 剛體重投影誤差 {np.nanmean(b['reproj_px'][:N][v]):.2f} px, "
                   f"wrist z 中位數 {np.median(b['joints_cam'][:N][v][:, 0, 2]):.3f} m")
     return h5_path
+
+
+def apply_depth_scale(h5_path: Path, args):
+    """ViDiHand2 的單目尺度 -> metric: 每手逐幀量深度比例 (depth_scale_ratio), 每段連續軌跡內取滑動中位數
+    (sliding_scale), joints_cam = apply_scale(joints_cam_model, scale, --scale-mode)。不合理的手 (hand_is_sane) 標為無效。"""
+    from egocap.hands import (SRC_DEPTH, SRC_MODEL, SRC_NONE, apply_scale, depth_scale_ratio, hand_is_sane,
+                              person_scale, project, sliding_scale)
+
+    params = {"mode": args.scale_mode, "window_s": args.scale_window, "min_count": args.scale_min_count, "range": list(args.scale_range),
+              "skin_offset": args.skin_offset, "max_depth": args.max_depth, "max_gap": args.max_gap}
+    with h5py.File(h5_path, "r+") as f:
+        if "hands/left/joints_cam_model" not in f:
+            raise SystemExit(f"{h5_path} 沒有 ViDiHand2 的 joints_cam_model (--hand-model wilor 的結果不能 --scale-only)")
+        K = f["K"][:].astype(np.float64)
+        ts = f["timestamps"][:].astype(np.float64)
+        depth = f["depth"]
+        hands = f["hands"]
+        Jm = {s: hands[f"{s}/joints_cam_model"][:].astype(np.float64) for s in SIDES}
+        mv = {s: hands[f"{s}/model_valid"][:] for s in SIDES}
+        def measure(J, mode):  # 逐幀逐手的深度比例
+            ratio = {s: np.full(len(ts), np.nan) for s in SIDES}
+            n_used = {s: np.zeros(len(ts), np.uint8) for s in SIDES}
+            for i in np.flatnonzero(mv["left"] | mv["right"]):
+                dm = depth[i].astype(np.float32) / 1000.0
+                for s in SIDES:
+                    if mv[s][i]:
+                        ratio[s][i], n_used[s][i] = depth_scale_ratio(J[s][i], dm, K, skin_offset=args.skin_offset,
+                                                                      z_max=args.max_depth, mode=mode)
+            return ratio, n_used
+
+        hybrid = args.scale_mode == "hybrid"
+        ratio, n_used = measure(Jm, "uniform" if hybrid else args.scale_mode)
+        hands.attrs["hand_model"] = "vidihand_v2"
+        if args.scale_mode in ("person", "hybrid"):
+            kp_size, nk = person_scale([ratio[s][mv[s]] for s in SIDES], tuple(args.scale_range))
+            params.update(person_scale=kp_size, person_frames=nk)
+            print(f"[scale] person: 手部大小倍率 {kp_size:.3f} (由 {nk} 個手-幀的深度比例取中位數, 兩手共用)")
+        if hybrid:  # 手的大小固定為 person 倍率, 再逐段沿射線平移到深度距離
+            Jm = {s: Jm[s] * kp_size for s in SIDES}
+            ratio, n_used = measure(Jm, "distance")
+        hands.attrs["scale_params"] = json.dumps(params)
+        for s in SIDES:
+            g = hands[s]
+            if args.scale_mode == "person":
+                scale = np.full(len(ts), kp_size)
+                from_depth = np.full(len(ts), nk > 0)
+                res = np.log(ratio[s][mv[s]] / kp_size)
+                res = res[np.isfinite(res)]
+                if len(res):
+                    print(f"[scale] {s:5s}: 逐幀深度與固定大小的距離差 中位數 {np.median(res):+.1%}, "
+                          f"|差| 中位數 {np.median(np.abs(res)):.1%}, 90% {np.percentile(np.abs(res), 90):.1%}")
+            else:
+                scale, from_depth = sliding_scale(ts, ratio[s], mv[s], window=args.scale_window, max_gap=args.max_gap,
+                                                  min_count=args.scale_min_count, scale_range=tuple(args.scale_range))
+            J = apply_scale(Jm[s], scale, "distance" if hybrid else args.scale_mode)
+            valid = mv[s] & np.array([hand_is_sane(P) for P in J])
+            kp = g["kp2d"][:].astype(np.float64)
+            reproj = np.full(len(ts), np.nan)
+            for i in np.flatnonzero(valid):
+                reproj[i] = np.linalg.norm(project(J[i], K) - kp[i], axis=1).mean()
+            J[~valid] = np.nan
+            source = np.where(valid, np.where(from_depth, SRC_DEPTH, SRC_MODEL), SRC_NONE).astype(np.uint8)
+            out = {"joints_cam": J.astype(np.float32), "joints_cam_rigid": J.astype(np.float32), "valid": valid,
+                   "source": source, "n_depth": n_used[s], "reproj_px": reproj.astype(np.float32),
+                   "scale_raw": ratio[s].astype(np.float32),
+                   "scale": np.where(valid, scale, np.nan).astype(np.float32)}
+            for k, v in out.items():
+                replace_dataset(g, k, v)
+            nv = int(valid.sum())
+            if nv:
+                sc = scale[valid]
+                print(f"[scale] {s:5s}: 有效 {nv}/{len(ts)} (模型 {mv[s].sum()}), 深度量到比例 "
+                      f"{np.isfinite(ratio[s][mv[s]]).mean():.0%} 幀, 段數 "
+                      f"{len(np.unique(np.cumsum(np.r_[1, np.diff(ts[valid]) > args.max_gap])))}, "
+                      f"尺度中位數 {np.median(sc):.3f} (5-95% {np.percentile(sc, 5):.3f}-{np.percentile(sc, 95):.3f}), "
+                      f"無深度段 {np.sum(source == SRC_MODEL)} 幀, wrist z 中位數 {np.median(J[valid][:, 0, 2]):.3f} m, "
+                      f"重投影誤差 {np.nanmean(reproj):.2f} px")
+            else:
+                print(f"[scale] {s:5s}: 沒有有效幀")
 
 
 def run_smoothing(h5_path: Path, p: KFParams, frame="auto"):
@@ -387,9 +525,26 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.0, help="去畸變裁切: 0 = 無黑邊, 1 = 保留全部像素")
     ap.add_argument("--rotate-cw", type=int, choices=[0, 90, 180, 270],
                     help="去畸變後順時鐘旋轉角度 (預設取 session meta.json 的 rotate_cw)")
-    ap.add_argument("--yolo-conf", type=float, default=0.4)
+    ap.add_argument("--hand-model", choices=["vidihand", "wilor"], default="vidihand",
+                    help="vidihand = ViDiHand2 整段影片 + 深度尺度校正 (預設); wilor = 逐幀 WiLoR + 深度平移")
     ap.add_argument("--max-depth", type=float, default=2.0, help="手部對齊採用的最大深度 [m]")
-    ap.add_argument("--no-reproject", action="store_true", help="不以 2D 反投影修正關節 x/y (純剛體平移)")
+    ap.add_argument("--skin-offset", type=float, default=0.01, help="深度量到皮膚表面, 關節中心再往後的距離 [m]")
+    vd = ap.add_argument_group("ViDiHand2 (--hand-model vidihand)")
+    vd.add_argument("--vidihand-resize", type=int, default=480, help="模型畫布短邊 [px] (取 32 的倍數)")
+    vd.add_argument("--scale-only", action="store_true", help="只對既有 results.h5 重跑深度尺度校正 (+ 平滑等後續)")
+    vd.add_argument("--scale-mode", choices=["hybrid", "person", "distance", "uniform"], default="hybrid",
+                    help="hybrid = 手的大小同 person, 再逐段沿手心射線平移到深度距離 (滑動中位數; 深度貼 RGB-D、2D 偏約 1 px, 預設); "
+                         "person = 整段一個手部大小倍率 (深度比例中位數, 兩手共用), 以相機原點縮放: 2D 投影不變、"
+                         "手的大小固定且隨人自動估計 (逐幀距離跟模型); distance = 模型手形大小不變, 每幀沿手心射線移到深度距離 "
+                         "(2D 會偏); uniform = 每幀以相機原點縮放到深度距離 (2D 不變, 手的大小逐幀變)")
+    vd.add_argument("--scale-window", type=float, default=1.0, help="尺度滑動中位數視窗 [s] (每段連續軌跡內)")
+    vd.add_argument("--scale-min-count", type=int, default=5,
+                    help="視窗內深度量測少於此數時改用該段時間上最近的這麼多個量測")
+    vd.add_argument("--scale-range", type=float, nargs=2, default=(0.5, 2.0), metavar=("MIN", "MAX"),
+                    help="逐幀深度比例的合理範圍, 超出視為壞量測")
+    wl = ap.add_argument_group("WiLoR (--hand-model wilor)")
+    wl.add_argument("--yolo-conf", type=float, default=0.4)
+    wl.add_argument("--no-reproject", action="store_true", help="不以 2D 反投影修正關節 x/y (純剛體平移)")
     ap.add_argument("--redo", action="store_true", help="已有 results.h5 也重跑")
     sm = ap.add_argument_group("時序平滑")
     sm.add_argument("--no-smooth", action="store_true")
@@ -431,7 +586,7 @@ def main():
 def run_one(session: Path, args, batch: bool = False):
     out = args.out_root / session_rel(session, RAW_ROOT)
     h5_path = out / "results.h5"
-    only = args.smooth_only or args.gravity_only or args.body_only
+    only = args.smooth_only or args.scale_only or args.gravity_only or args.body_only
     if batch and not only and h5_path.exists() and not args.redo:
         print(f"{h5_path} 已存在, 略過 (--redo 重跑)")
         return
@@ -451,13 +606,17 @@ def run_one(session: Path, args, batch: bool = False):
 
 
 def _run_one(session: Path, out: Path, h5_path: Path, args):
-    only = args.smooth_only or args.gravity_only or args.body_only
+    only = args.smooth_only or args.scale_only or args.gravity_only or args.body_only
     if not only:
         if h5_path.exists() and not args.redo:
             raise SystemExit(f"{h5_path} 已存在 (--redo 重跑, --smooth-only 只重跑平滑)")
         process(session, out, args)
+        if args.hand_model == "vidihand":
+            apply_depth_scale(h5_path, args)
     elif not h5_path.exists():
         raise SystemExit(f"找不到 {h5_path}")
+    elif args.scale_only:
+        apply_depth_scale(h5_path, args)
 
     if not args.no_smooth and not (args.gravity_only or args.body_only):
         p = KFParams(q_wrist=args.q_wrist, q_joint=args.q_joint, sigma_xy=args.sigma_xy,
@@ -468,7 +627,7 @@ def _run_one(session: Path, out: Path, h5_path: Path, args):
     if not args.no_gravity and not args.body_only:
         with h5py.File(h5_path, "r") as f:
             has_gravity = "gravity/R_world_cam" in f
-        if args.gravity_only or not args.smooth_only or not has_gravity:
+        if args.gravity_only or not (args.smooth_only or args.scale_only) or not has_gravity:
             estimate_gravity(h5_path, args.pitch_prior, args.angle_smooth, args.camera_angle)
         apply_gravity(h5_path)
         apply_hand_height(h5_path)

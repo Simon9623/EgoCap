@@ -3,7 +3,7 @@
 頭戴的 **Intel RealSense D435F** 錄影 (彩色 + 硬體深度),離線產生:
 
 - **深度圖**:D435F 主動紅外線雙目的硬體深度,錄影時存原始深度,處理時在 PC 上對齊到彩色相機
-- **雙手 21 關節 3D** (metric, 相機座標與水平座標):RealSense 深度 + WiLoR 手部模型 + KF/RTS 平滑 + 骨長鎖定
+- **雙手 21 關節 3D** (metric, 相機座標與水平座標):ViDiHand2 手形 (整段影片重建) + RealSense 深度逐段校正 metric 尺度 + KF/RTS 平滑 + 骨長鎖定 (`--hand-model wilor` = 舊的逐幀 WiLoR)
 - **相機 pitch/roll** (重力方向):深度圖桌面平面 + SLAM 位姿 (頭部水平約束)
 - **推算的上半身骨架**:頭 (= 相機) + 雙手腕 → 頸、肩、肘、骨盆
 - **相機 6DoF 軌跡**:ORB-SLAM3 **RGB-D 視覺里程計 (VO)**,只用影像 + 深度,直接 metric 尺度
@@ -95,7 +95,8 @@ tools/         pi_server.py (手機控制樹莓派錄影), pull_pi.py (拉回錄
 slam/          ORB-SLAM3 包裝 (egocap_slam.cc: RGB-D / RGB-D-Inertial + 手部遮罩, patch, build_all.sh, deps/, build/)
 ORB_SLAM3/     ORB-SLAM3 原始碼 (編譯時套 slam/orbslam3_egocap*.patch: 輸出 / 第二輪介面、_mask = ORBextractor 遮罩、
                _imu = IMU.fastInit + RGB-D-Inertial 不因頭部平移太小而重置地圖)
-WiLoR/         WiLoR 手部模型 (pretrained_models/, mano_data/)
+ViDiHand/      ViDiHand2 手部模型 (02 預設; vidihand_v2/, checkpoints/ 第一次使用時自動從 Hugging Face 下載, 約 6 GB)
+WiLoR/         WiLoR 手部模型 (pretrained_models/, mano_data/; --hand-model wilor)
 config/        (舊 USB 相機 / Kalibr 的標定資料,已不使用)
 data/raw/[<任務>/]<ts>/        錄影原始資料 (可依任務分資料夾)
 data/processed/[<任務>/]<ts>/  results.h5, viz.rrd, slam/ (與 raw 相同結構)
@@ -107,7 +108,8 @@ stereo/        (獨立實驗) 兩台 USB 相機的雙目深度,與主流程無�
 **Python** (系統 `python3`;目前環境 torch 2.9 + CUDA 12.8、rerun 0.23):
 - 需要 `pyrealsense2` (`pip install --user pyrealsense2`,目前 2.59;內含 librealsense,不需另裝 SDK)、
   `torch` (WiLoR 用)、`opencv-python`、`numpy`、`scipy`、`h5py`、`rerun-sdk`,
-  以及 `WiLoR/requirements.txt` 的相依套件。
+  以及 `WiLoR/requirements.txt` 的相依套件;ViDiHand2 另需 `safetensors`、`smplx`、`einops`、`imageio-ffmpeg`
+  (`pip install --user imageio-ffmpeg`;其餘系統環境已有,不需要 `ViDiHand/requirements.txt` 的 conda 環境),只能跑 CUDA。
 - 模型權重:`WiLoR/pretrained_models/{detector.pt, wilor_final.ckpt}` 與 `WiLoR/mano_data/` (MANO 模型需自行申請下載)。
 
 **RealSense udev 規則** (一次性,需要 sudo):pip 版 pyrealsense2 不會裝 udev 規則;沒有規則時可能 `Permission denied`。
@@ -195,11 +197,26 @@ python3 03_visualize.py --spawn                                # 4. 開 Rerun
 
 ### 2.2.2 處理 (02_process.py)
 
-流程:彩色 + RealSense 深度 → WiLoR 手部 → metric 對齊 → KF/RTS 平滑 + 骨長鎖定 → 相機角度 (重力) → 上半身骨架。
+流程:彩色 + RealSense 深度 → ViDiHand2 手部 (整段影片) → 每手 metric 尺度以深度逐段校正 → KF/RTS 平滑 + 骨長鎖定 → 相機角度 (重力) → 上半身骨架。
 
-- 深度取對齊到彩色的 `depth_color.h5` (第一次會自動由 `depth.h5` 產生;舊錄影直接用 `depth.h5`),原廠內參無畸變所以不重新取樣;速度只受 WiLoR 限制 (比即時快)。
+- **手部模型** (`--hand-model`):`vidihand` (預設) 先讀完整段影片 (記憶體約 0.9 MB/幀) 再一次跑 ViDiHand2,手形與位置時序一致、
+  手被遮住時也有估計;`wilor` 為舊的逐幀 WiLoR + 深度平移 (`source = 2` = WiLoR fallback)。
+- **尺度校正** (vidihand):ViDiHand2 是單目重建,尺度 (距離) 不準。每幀每手在關節投影點取深度表面,
+  比例 `r = (深度 + --skin-offset) / 模型深度` (log 空間 MAD 剔除遮擋 / 背景),在每段連續軌跡 (間隔 > `--max-gap` 斷開) 內取
+  `--scale-window` 秒的滑動中位數。`--scale-mode`:
+  - `hybrid` (預設):手的大小同 `person` (整段一個倍率 k),再以滑動中位數逐段沿手心射線平移到 RGB-D 深度距離。
+    深度貼合 RGB-D (實測 |Δz| 中位數 0.3 cm)、2D 只偏約 1 px、手的大小固定且隨人自動估計。
+  - `person`:整段 session 只用一個手部大小倍率 = 兩手所有幀深度比例的中位數 (同一人共用),以相機原點等比縮放。
+    2D 投影完全不變、手的大小整段固定,且隨人自動估計 (不必量手長,換人也適用);逐幀距離跟著模型,深度只決定平均尺度
+    (統計會印出逐幀深度與固定大小的距離差)。
+  - `distance`:保留 ViDiHand2 模型的手形大小 (平均手),整隻手沿手心 (關節重心) 射線平移到逐段深度距離;手比平均小的人 2D 會偏。
+  - `uniform`:逐段以相機原點等比縮放到深度距離 (2D 不變,但手的大小逐段變)。
+  整段量不到深度時保留模型尺度 (`source = 2`)。
+  調參不必重跑模型:`--scale-only`。
+
+- 深度取對齊到彩色的 `depth_color.h5` (第一次會自動由 `depth.h5` 產生;舊錄影直接用 `depth.h5`),原廠內參無畸變所以不重新取樣;速度主要受手部模型限制。
   沒有 `depth.h5` 的 session (舊 USB 相機) 會直接報錯。
-- 深度的空洞 (0) 不參與手部對齊與桌面擬合;手的大部分關節都沒有深度時退回 WiLoR 自己的平移 (`source = 2`)。
+- 深度的空洞 (0) 不參與手部對齊與桌面擬合;手的大部分關節都沒有深度時退回模型自己的尺度 / 平移 (`source = 2`)。
 - 指定 session:`python3 02_process.py data/raw/<任務>/<session>`;整個任務:`--task <任務>`;全部:`--all` (見上方「選擇 session」)
 - 看進度:另開終端機 `tail -f process.log` (每 30 幀印一行)
 - 試跑:`--max-frames 300`;之後處理整段要加 `--redo` 覆蓋
@@ -312,9 +329,17 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 | `--calib FILE` | session 的 calib.json | 覆寫相機內參 |
 | `--rotate-cw 0\|90\|180\|270` | meta.json 的值 | 相機裝歪時順時鐘旋轉影像 |
 | `--alpha A` | 0 | 去畸變裁切 (0 = 無黑邊,1 = 保留全部像素);D435F 原廠內參無畸變,實際上沒有作用 |
-| `--yolo-conf C` | 0.4 | WiLoR 手部偵測器信心門檻 |
-| `--max-depth M` | 2.0 | 手部對齊採用的最大深度 [m] |
-| `--no-reproject` | 關 | 不以 2D 反投影修正關節 x/y (純剛體平移) |
+| `--hand-model vidihand\|wilor` | vidihand | 手部模型 (見上) |
+| `--max-depth M` | 2.0 | 手部對齊 / 尺度校正採用的最大深度 [m] |
+| `--skin-offset M` | 0.01 | 深度量到皮膚表面,關節中心再往後的距離 [m] |
+| `--vidihand-resize PX` | 480 | ViDiHand2 畫布短邊 |
+| `--scale-mode hybrid\|person\|distance\|uniform` | hybrid | hybrid = person 的手大小 + 逐段沿射線平移到深度距離;person = 整段一個手部大小 (深度估計, 2D 不變, 距離跟模型);distance = 模型手形大小、沿射線平移;uniform = 逐段等比縮放 |
+| `--scale-window S` | 1.0 | 尺度滑動中位數視窗 [s] (每段連續軌跡內) |
+| `--scale-min-count N` | 5 | 視窗內深度量測少於 N 時改用該段時間上最近的 N 個 |
+| `--scale-range MIN MAX` | 0.5 2.0 | 逐幀深度比例的合理範圍,超出視為壞量測 |
+| `--scale-only` | 關 | 只對既有 results.h5 重跑尺度校正 (+ 平滑 / 水平座標 / 身體 / 位姿) |
+| `--yolo-conf C` | 0.4 | (wilor) 手部偵測器信心門檻 |
+| `--no-reproject` | 關 | (wilor) 不以 2D 反投影修正關節 x/y (純剛體平移) |
 | `--out-root DIR` | `data/processed` | 輸出根目錄 |
 
 **時序平滑**
@@ -419,10 +444,11 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 
 ## 2.4 部分重跑
 
-不必重跑深度 / WiLoR 的部分重跑:
+不必重跑深度 / 手部模型的部分重跑:
 
 | 指令 | 用途 |
 |---|---|
+| `02_process.py <session> --scale-only --scale-window 2` | 只重跑 ViDiHand2 的深度尺度校正 (平滑等後續跟著更新) |
 | `02_process.py <session> --smooth-only` | 只重跑時序平滑 (水平座標跟著更新;有 `/slam` 時在世界座標平滑,`joints_slam_smooth` 也更新) |
 | `02_process.py <session> --gravity-only` | 只重新估計相機角度 / 水平座標 (身體骨架跟著更新) |
 | `02_process.py <session> --gravity-only --camera-angle 60` | 相機固定往下 60° (roll 0) |
@@ -462,7 +488,7 @@ mode  = f["slam"].attrs["mode"]                    # "rgbd" (RGB-D VO)
 - `*_smooth` 為平滑後結果;不含 `_smooth` 的是逐幀原始結果 (看 `valid`)。
 - `/depth` (N,H,W) uint16 [mm] 為 D435F 硬體深度 (對齊彩色),0 = 無深度。
 
-**雙手資料**:`hands/left`、`hands/right` 兩組欄位格式相同、各自獨立平滑,左右手由 WiLoR 判定 (每幀每側最多取 YOLO 分數最高的一隻)。
+**雙手資料**:`hands/left`、`hands/right` 兩組欄位格式相同、各自獨立平滑,左右手由手部模型判定 (ViDiHand2 每幀固定輸出左右各一;WiLoR 每側取 YOLO 分數最高的一隻)。
 兩手同時有效的幀 = `hands/left/smooth_valid & hands/right/smooth_valid`:
 
 ```python
@@ -493,12 +519,17 @@ J_lr = np.stack([f["hands/left/joints_cam_smooth"][:], f["hands/right/joints_cam
 - 舊版的 `palm_*` / `gripper_{world,slam}*` (手掌座標、手掌繞 x 軸 +90° 的夾爪座標) 不再寫入;舊的 results.h5 重跑
   `02_process.py <session> --smooth-only` 或 `04_slam.py <session> --merge-only` 會換成 `pose_*`。
 
-**Metric 手部對齊** (`egocap/hands.py: align_hand`):WiLoR 給出以 wrist 為原點的手形;在每個關節的 2D 點取 RealSense 深度,
+**ViDiHand2 尺度校正** (`egocap/hands.py: depth_scale_ratio, sliding_scale, person_scale`;`02_process.py: apply_depth_scale`):
+`hands/*/joints_cam_model` = ViDiHand2 原始輸出,`scale_raw` = 逐幀深度比例 (NaN = 量不到),`scale` = 採用的滑動中位數,
+`joints_cam = joints_cam_rigid` = `hybrid`:先 `k * joints_cam_model`,再沿關節重心射線平移到 `scale` 倍距離 (`scale_raw` / `scale` 為這一步的距離比例)、`person`:`k * joints_cam_model` (k = `person_scale` 整段一個,記在 `scale_params`)、`distance`:沿關節重心射線平移到 `scale` 倍距離 (手形大小不變)、`uniform`:`scale * joints_cam_model`;
+`reproj_px` = 校正後投影與模型 2D 的誤差;`hands.attrs["scale_params"]` 記錄參數。之後照原流程平滑 + 骨長鎖定 (整段中位數)。
+
+**Metric 手部對齊 (wilor)** (`egocap/hands.py: align_hand`):WiLoR 給出以 wrist 為原點的手形;在每個關節的 2D 點取 RealSense 深度,
 以 MAD 剔除離群值後取中位數得到 wrist 深度,再由 2D 重投影求 x/y。預設再逐關節用 2D 關鍵點反投影修正 x/y,
 由此產生的骨長抖動由平滑步驟的骨長鎖定處理。
 
 **手部時序平滑** (`egocap/smoothing.py`):每個關節各自跑等速度 Kalman filter + RTS (前後向) smoother,量測雜訊深度方向較大
-(`--sigma-z`) 並依 WiLoR 信心縮放,Mahalanobis gating 剔除錯誤偵測,0.5 s 內的漏偵測以預測補上,最後鎖定骨長。
+(`--sigma-z`) 並依偵測信心 (WiLoR YOLO 分數 / ViDiHand2 手存在機率) 縮放,Mahalanobis gating 剔除錯誤偵測,0.5 s 內的漏偵測以預測補上,最後鎖定骨長。
 相機是頭戴的:在相機座標濾波時,頭一轉手就在畫面中大幅移動,等速度模型會把頭部運動當成手的運動 (過度平滑或誤拒正確量測)。
 所以**有 SLAM 位姿時改在 SLAM 世界座標濾波** (扣掉頭部運動;量測雜訊的各向異性隨每幀相機姿態轉過去),濾完再轉回相機座標;
 SLAM 沒有位姿的幀退回相機座標濾波的結果。`hands/*/smooth_in_world` 標示每幀用的是哪一種,`hands.attrs["smooth_frame"]` = world / cam。

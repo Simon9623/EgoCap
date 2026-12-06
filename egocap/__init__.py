@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WILOR_DIR = ROOT / "WiLoR"
+VIDIHAND_DIR = ROOT / "ViDiHand"  # ViDiHand2 (影片擴散模型手部重建), 02_process.py --hand-model vidihand 時才匯入
 RAW_ROOT = ROOT / "data" / "raw"
 PROCESSED_ROOT = ROOT / "data" / "processed"
 
