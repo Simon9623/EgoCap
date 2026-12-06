@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Step 4: ORB-SLAM3 RGB-D 視覺里程計 (VO) 估計相機 6DoF 位姿 (RealSense D435F 彩色 + 硬體深度;
-有 imu.csv (D435IF, 01_record.py) 時用 RGB-D-Inertial, --no-imu 關閉)。
+"""Step 4: ORB-SLAM3 用 D435IF RGB-D 與 IMU 估計相機 6DoF，將軌跡對齊重力。
+--no-imu 只關閉追蹤器的 IMU 融合；合併軌跡時仍會用可用的 IMU 對齊重力。
 
 手部遮罩 (預設 --hand-mask auto, 需要先跑 02_process.py): 頭戴相機往下看時桌面幾乎沒有紋理, 特徵點大多落在移動中的
 手 / 護腕 / 手臂上, ORB-SLAM3 會把手的運動當成頭的運動 (相機位姿跳動)。02 的手部 2D 關鍵點 -> 手 + 前臂遮罩
@@ -10,8 +10,8 @@
 下游轉檔會在那裡切段)。
 
 RGB-D SLAM (ORB-SLAM3 RGBD): 深度直接給 metric 尺度, 含 loop closing / 地圖合併 / BA;
-寫入 results.h5 時再把 z 轉正 (重力): 頭有左右轉時用「不歪頭」水平約束 + 桌面, 否則 02 的逐幀桌面平面轉到
-SLAM 世界, 取多數幀一致的平面, 再以它重新擬合每幀深度圖 -> 世界中唯一的桌面平面 = 水平。
+寫入 results.h5 時，把同時間的 IMU 上方向轉入 SLAM 世界，從一致的方向估計 z 軸。
+深度以 IMU 方向限制桌面擬合，求桌面高度。沒有相容 IMU 的舊錄影沿用頭部水平約束或一致的桌面平面。
 閉環最佳化軌跡 (仿 Project Aria MPS 的 closed-loop trajectory, 預設開啟, --no-refine 關閉):
   第一輪 ORB-SLAM3 跑完並等 loop closing / 全域 BA 結束後, 第二輪把每一幀以第一輪的最終位姿為初值,
   對「最終最佳化後的地圖」(固定) 重新特徵比對 + 位姿最佳化。第一輪只有 keyframe 被 BA 修正, 一般幀是追蹤當下
@@ -65,6 +65,7 @@ from egocap.constants import SIDES
 from egocap.gravity import (angles_from_up, horizon_up, median_abs_roll, plane_consensus, planes_to_world,
                             refit_planes, rotation_cam_to_world)
 from egocap.handmask import HandMasker
+from egocap.imu import IMUData, camera_up, interpolate_samples, load_imu
 from egocap.realsense import has_depth, open_depth
 from egocap.poses import write_poses
 from egocap.smoothing import KFParams
@@ -143,50 +144,24 @@ def imu_text(imu: dict | None) -> str:
             + f"IMU.Frequency: {imu['rate']:.1f}\n")
 
 
-def write_imu_csv(session: Path, out: Path, t_end: float) -> dict | None:
-    """raw imu.csv (t, sensor, x, y, z) -> egocap_slam 的 imu.csv (t, gx, gy, gz, ax, ay, az):
-    以陀螺儀時間為準, 加速度計線性內插到同一時間。回傳 {"T_imu_color", "rate", "n"}, 沒有 IMU = None。"""
-    raw = session / "imu.csv"
-    meta = json.loads((session / "meta.json").read_text()).get("imu")
-    if not raw.is_file():
+def write_imu_csv(imu: IMUData | None, out: Path, t_end: float) -> dict | None:
+    """將同一時間的陀螺儀和加速度計寫給 ORB-SLAM3。樣本不足時仍可單獨使用 IMU 對齊重力。"""
+    if imu is None:
         return None
-    with open(raw) as fh:
-        header = fh.readline().strip()
-    calib = json.loads((session / "calib.json").read_text()) if (session / "calib.json").is_file() else {}
-    if header.startswith("sensor,t,") and "T_color_imu" in calib:
-        # 另一版錄影程式 (Windows): sensor = gyro / accel 字串, t 與 timestamps.csv 同時間軸,
-        # 外參在 calib.json 的 T_color_imu (p_color = T @ p_imu)
-        cols = header.split(",")
-        it, ix = cols.index("t"), cols.index("x")
-        sid = {"gyro": 0.0, "accel": 1.0}
-        rows = [ln.split(",") for ln in raw.read_text().splitlines()[1:] if ln]
-        a = np.array([[float(r[it]), sid[r[0]], float(r[ix]), float(r[ix + 1]), float(r[ix + 2])]
-                      for r in rows if r[0] in sid], np.float64).reshape(-1, 5)
-        a = a[np.argsort(a[:, 0], kind="stable")]
-        meta = {"T_imu_color": np.linalg.inv(np.asarray(calib["T_color_imu"], np.float64)).tolist()}
-    elif header != "t,sensor,x,y,z" or not isinstance(meta, dict) or "T_imu_color" not in meta:
-        # 2026-10-30 之前 (舊 VIO 版) 錄的 imu.csv 格式不同, 照舊忽略
-        print(f"[imu] {raw.name} 是舊格式 (header {header!r}) 或 meta.json 沒有 imu.T_imu_color, 不用 IMU")
+    accel = interpolate_samples(imu.t_gyro, imu.t_accel, imu.accel)
+    keep = (imu.t_gyro <= t_end + 0.1) & np.isfinite(accel).all(axis=1)
+    t = imu.t_gyro[keep]
+    if len(t) < 100 or len(imu.t_accel) < 20:
+        print(f"[imu] 同步樣本太少 (陀螺儀 {len(t)}，加速度計 {len(imu.t_accel)})，追蹤使用 RGB-D")
         return None
-    else:
-        a = np.loadtxt(raw, delimiter=",", skiprows=1, ndmin=2)
-    g, acc = a[a[:, 1] == 0], a[a[:, 1] == 1]
-    if len(g) < 100 or len(acc) < 20:
-        print(f"[imu] imu.csv 樣本太少 (陀螺儀 {len(g)}, 加速度計 {len(acc)}), 不用 IMU")
-        return None
-    g = g[np.r_[True, np.diff(g[:, 0]) > 0]]
-    acc = acc[np.r_[True, np.diff(acc[:, 0]) > 0]]
-    keep = (g[:, 0] >= acc[0, 0]) & (g[:, 0] <= min(acc[-1, 0], t_end + 0.1))
-    g = g[keep]
-    A = np.stack([np.interp(g[:, 0], acc[:, 0], acc[:, k]) for k in (2, 3, 4)], 1)
-    np.savetxt(out, np.c_[g[:, 0], g[:, 2:5], A], fmt="%.6f", delimiter=",", header="t,gx,gy,gz,ax,ay,az",
-               comments="")
-    dt = np.diff(g[:, 0])
+    np.savetxt(out, np.c_[t, imu.gyro[keep], accel[keep]], fmt="%.6f", delimiter=",",
+               header="t,gx,gy,gz,ax,ay,az", comments="")
+    dt = np.diff(t)
     rate = 1.0 / np.median(dt)
     gaps = int(np.sum(dt > 5.0 / rate))
-    print(f"[imu] {len(g)} 筆 (陀螺儀 {rate:.0f} Hz, 加速度計 {1.0 / np.median(np.diff(acc[:, 0])):.0f} Hz 內插)"
+    print(f"[imu] {len(t)} 筆 (陀螺儀 {rate:.0f} Hz, 加速度計 {1.0 / np.median(np.diff(imu.t_accel)):.0f} Hz 內插)"
           + (f", [warn] {gaps} 個缺口 > {5000 / rate:.0f} ms" if gaps else ""))
-    return {"T_imu_color": meta["T_imu_color"], "rate": rate, "n": len(g)}
+    return {"T_imu_color": imu.T_imu_color, "rate": rate}
 
 
 def read_pose_file(path: Path, n_cols=9):
@@ -352,7 +327,7 @@ def run_orbslam(session: Path, slam_dir: Path, viewer: bool, refine: bool, joint
     return read_pose_file(slam_dir / "trajectory.txt")[0]
 
 
-def run_slam(session: Path, slam_dir: Path, args) -> Path:
+def run_slam(session: Path, slam_dir: Path, args, imu_data: IMUData | None = None) -> Path:
     if not SLAM_BIN.is_file():
         raise SystemExit(f"找不到 {SLAM_BIN},請先執行 bash slam/build_all.sh")
     if not has_depth(session):
@@ -375,7 +350,7 @@ def run_slam(session: Path, slam_dir: Path, args) -> Path:
     np.savetxt(slam_dir / "frames.csv", np.c_[frames, ts[frames]], fmt=["%d", "%.6f"], delimiter=",",
                header="frame,t", comments="")
     fps = meta.get("measured_fps") or len(ts) / max(ts[-1] - ts[0], 1e-6)
-    imu = None if args.no_imu else write_imu_csv(session, slam_dir / "imu.csv", float(ts[frames[-1]]))
+    imu = None if args.no_imu else write_imu_csv(imu_data, slam_dir / "imu.csv", float(ts[frames[-1]]))
     if imu is None:
         (slam_dir / "imu.csv").write_text("t,gx,gy,gz,ax,ay,az\n")  # egocap_slam 的必要參數, VO 不使用
         if not args.no_imu and not (session / "imu.csv").is_file():
@@ -536,6 +511,29 @@ def fit_world_table(f, R, t, valid, up0, label):
     return {"up_w": up_w, "d_w": d_w, "n_cam": n_cam, "d_cam": d_cam, "inl": inl}
 
 
+def empty_table(n_frames, up_w):
+    return {"up_w": up_w, "d_w": None, "n_cam": np.full((n_frames, 3), np.nan),
+            "d_cam": np.full(n_frames, np.nan), "inl": np.zeros(n_frames, bool)}
+
+
+def imu_world_up(T, valid, imu_up):
+    """將 IMU 方向轉到 SLAM 世界，取跨幀共識以降低加速與位姿誤差。"""
+    matched = valid & np.isfinite(imu_up).all(axis=1)
+    if not matched.any():
+        return None
+    world = np.einsum("nij,nj->ni", T[matched, :3, :3], imu_up[matched])
+    median = np.median(world, axis=0)
+    length = np.linalg.norm(median)
+    if length < 1e-6:
+        return None
+    inliers = world @ (median / length) > np.cos(np.radians(20.0))
+    if not inliers.any() or inliers.sum() * 2 < len(world):
+        return None
+    up = world[inliers].mean(axis=0)
+    print(f"[gravity] IMU: {inliers.sum()}/{len(world)} 幀的世界上方向一致")
+    return up / np.linalg.norm(up)
+
+
 def up_from_table(T_raw, valid_raw, f, horizon_cond=0.05, min_yaw_spread=10.0, max_roll=15.0):
     """重力方向 (回傳 (up_w, src, table))。
     1. 頭有左右轉 (horizon_up 可靠: 條件數小且左右轉動 RMS >= min_yaw_spread): 「上」= 與各幀影像 x 軸都垂直的方向 (不歪頭假設), 再以它為預期方向逐幀找桌面;
@@ -555,9 +553,7 @@ def up_from_table(T_raw, valid_raw, f, horizon_cond=0.05, min_yaw_spread=10.0, m
                 print(f"[gravity] 桌面與水平約束差 {dev:.1f}°, 用桌面法向量 (歪頭中位數 {median_abs_roll(R[v], tab['up_w']):.1f}°)")
                 return tab["up_w"], "table + horizon (桌面平面, 以頭部水平約束找)", tab
             print(f"[gravity] 桌面與水平約束差 {dev:.1f}° (太大), 只用水平約束")
-        N = len(v)
-        tab = {"up_w": up_h, "d_w": None, "n_cam": np.full((N, 3), np.nan), "d_cam": np.full(N, np.nan),
-               "inl": np.zeros(N, bool)}
+        tab = empty_table(len(v), up_h)
         print(f"[gravity] 只用水平約束 (歪頭中位數 {median_abs_roll(R[v], up_h):.1f}°), 沒有桌面高度")
         return up_h, "horizon (頭部不歪頭約束, 沒有桌面)", tab
 
@@ -635,13 +631,14 @@ def smooth_poses(T, valid, sigma=1.5, outlier_k=6.0):
     return out, len(bad)
 
 
-def align_gravity(slam_h5: Path, f, pose_smooth: float = 1.5):
+def align_gravity(slam_h5: Path, f, pose_smooth: float = 1.5, imu: IMUData | None = None):
     """RGB-D 軌跡 (已是 metric) -> z 朝上 (重力), 改寫 slam.h5。
-    重力: 頭部水平約束 / SLAM 世界中一致的桌面平面 (up_from_table), 回傳該桌面 dict 給 update_gravity_from_slam。
+    重力由對時的 IMU 決定，舊錄影沿用 up_from_table。回傳桌面量測給 update_gravity_from_slam。
     一律從 T_world_cam_raw / map_points_raw / T_world_cam_track_raw (ORB-SLAM3 原始輸出) 重算, 可重複執行。"""
     with h5py.File(slam_h5, "r") as s:
         T_raw = s["T_world_cam_raw"][:] if "T_world_cam_raw" in s else s["T_world_cam"][:]
         valid = s["valid"][:]
+        timestamps = s["timestamps"][:]
         mp = (s["map_points_raw"] if "map_points_raw" in s else s["map_points"])[:].astype(np.float64)
     if not valid.any():
         print("[align] 沒有位姿, 無法對齊")
@@ -654,7 +651,26 @@ def align_gravity(slam_h5: Path, f, pose_smooth: float = 1.5):
         j0, j1 = pose_jitter(T_in, valid), pose_jitter(T_raw, valid)
         print(f"[pose] 位姿去抖動 (高斯 sigma {pose_smooth:g} 幀): 剔除跳點 {n_bad} 幀, 抖動 (二階差分 rms) "
               f"位置 {j0[0] * 1e3:.2f} -> {j1[0] * 1e3:.2f} mm, 角度 {j0[1]:.3f} -> {j1[1]:.3f}°" if j0 and j1 else "")
-    up_w, up_src, table = up_from_table(T_raw, valid, f)
+    up_imu = camera_up(imu, timestamps) if imu is not None else None
+    up_w = imu_world_up(T_raw, valid, up_imu) if up_imu is not None else None
+    if up_w is None:
+        if imu is not None and imu.required:
+            raise SystemExit("[align] D435IF 的 IMU 與有效 SLAM 位姿沒有一致的重力方向，無法對齊")
+        up_w, up_src, table = up_from_table(T_raw, valid, f)
+    else:
+        up_src = "imu"
+        R, t, v = results_poses(T_raw, valid, f)
+        table = fit_world_table(f, R, t, v, up_w, "以 IMU 方向找桌面")
+        if table is None:
+            table = empty_table(len(v), up_w)
+        else:
+            # 取桌面上最接近各相機的點，投影到 IMU 的上方向估計桌高。
+            k = table["inl"]
+            n_w = np.einsum("nij,nj->ni", R[k], table["n_cam"][k])
+            p = t[k] - table["d_cam"][k, None] * n_w
+            table["d_w"] = -float(np.median(p @ up_w))
+        R_res_raw = cam_rotation_from_raw(int(f.attrs.get("rotate_cw", 0)))
+        table["up_imu_cam"] = up_imu[f["frame_idx"][:]] @ R_res_raw.T
     R_al = Rotation.align_vectors([[0.0, 0.0, 1.0]], [up_w])[0].as_matrix()
     T_al = T_raw.copy()
     T_al[valid, :3, :3] = R_al @ T_raw[valid, :3, :3]
@@ -680,11 +696,11 @@ def align_gravity(slam_h5: Path, f, pose_smooth: float = 1.5):
 
 
 def update_gravity_from_slam(f, T, valid, table):
-    """02 用桌面平面估的重力, 改用 SLAM 位姿重寫 /gravity: 世界中只有一個桌面平面 (z = table_z),
-    每幀 up_cam = R_wc^T z、相機距桌面 = 相機高度 - table_z, 頭怎麼轉都一致。SLAM 沒有位姿的幀保留 02 的值。
+    """以對齊重力的 SLAM 位姿重寫 /gravity: 世界中只有一個桌面平面 (z = table_z),
+    每幀 up_cam = R_wc^T z、相機距桌面 = 相機高度 - table_z。無位姿幀的上方向優先使用同步 IMU，桌高沿用 02。
     02 原本的 /gravity 移到 /gravity/from_02 (可重複執行)。T: results 相機 -> SLAM 世界 (z 朝上)。"""
     g02 = gravity_02(f)
-    if g02.attrs.get("source") != "table" or table is None:
+    if table is None:
         return
     R, t = T[:, :3, :3], T[:, :3, 3]
     table_z = np.nan if table["d_w"] is None else -table["d_w"]  # 轉正後 up_w = z: z + d = 0 (沒有桌面 = NaN)
@@ -692,8 +708,16 @@ def update_gravity_from_slam(f, T, valid, table):
     old_attrs = dict(g02.attrs)
     up = old["up_cam"].astype(np.float64)
     h = old["table_height"].astype(np.float64)
+    imu_up = table.get("up_imu_cam")
+    if imu_up is not None:
+        has_imu = np.isfinite(imu_up).all(axis=1)
+        up[has_imu] = imu_up[has_imu]
     up[valid] = np.einsum("nji,j->ni", R[valid], np.array([0.0, 0.0, 1.0]))
     h[valid] = t[valid, 2] - table_z
+    n_plane = (old["plane_normal_cam"] if "plane_normal_cam" in old else old["up_cam_raw"]).copy()
+    d_plane = old["table_height_raw"].copy()
+    n_plane[valid] = up[valid]
+    d_plane[valid] = h[valid]
     ang = np.array([angles_from_up(u) for u in up])
     del f["gravity"]
     g = f.create_group("gravity")
@@ -703,14 +727,16 @@ def update_gravity_from_slam(f, T, valid, table):
     o.attrs.update(old_attrs)
     data = {"up_cam": up, "table_height": h, "R_world_cam": np.stack([rotation_cam_to_world(u) for u in up]),
             "pitch_deg": ang[:, 0], "roll_deg": ang[:, 1],
-            # 逐幀量到的桌面平面 (以 SLAM 預期方向重新擬合; 03 畫成 raw 點, 比對用)
-            "up_cam_raw": table["n_cam"], "table_height_measured": table["d_cam"], "table_inlier": table["inl"],
-            # 手部到桌面高度 (02 apply_hand_height) 改用這個一致的桌面
-            "plane_normal_cam": up, "table_height_raw": h}
+            "up_cam_raw": table["n_cam"] if imu_up is None else imu_up,
+            "table_normal_measured": table["n_cam"], "table_height_measured": table["d_cam"],
+            "table_inlier": table["inl"], "plane_normal_cam": n_plane, "table_height_raw": d_plane}
+    if imu_up is not None:
+        data["up_cam_imu"] = imu_up
     for k, v in data.items():
         g[k] = v.astype(np.float32) if v.dtype.kind == "f" else v
     g.attrs.update({"source": "slam", "mode": "slam", "table_z": table_z,
-                    "method": "SLAM 位姿 + 世界座標中一致的桌面平面 (04_slam.py), 原本 02 的估計在 from_02",
+                    "up_source": f["slam"].attrs.get("up_source", ""),
+                    "method": "由已對齊重力的 SLAM 位姿取得相機傾角，02 的估計在 from_02",
                     "pitch_prior_deg": old_attrs.get("pitch_prior_deg", np.nan),
                     "smooth_frames": old_attrs.get("smooth_frames", 0)})
     print(f"[gravity] 改用 SLAM 位姿: pitch {np.median(ang[valid, 0]):.1f}° "
@@ -720,7 +746,7 @@ def update_gravity_from_slam(f, T, valid, table):
           f"{np.nanmax(h[valid]) if np.isfinite(table_z) else np.nan:.2f}), 桌面 z = {table_z:.3f} m")
 
 
-def merge_into_results(slam_h5: Path, h5_path: Path, pose_smooth: float = 1.5):
+def merge_into_results(slam_h5: Path, h5_path: Path, pose_smooth: float = 1.5, imu: IMUData | None = None):
     with h5py.File(slam_h5, "r") as s:
         mode = s.attrs.get("mode", "")
         if mode != "rgbd":
@@ -731,7 +757,7 @@ def merge_into_results(slam_h5: Path, h5_path: Path, pose_smooth: float = 1.5):
             raise SystemExit(f"results.h5 ({fi.max() + 1} 幀) 與 slam.h5 ({len(ts_s)} 幀) 的幀時間對不上 "
                              "(不同 session, 或 results.h5 是舊版 02_process.py 處理的: 請重跑 02_process.py --redo)")
     with h5py.File(h5_path, "r") as f:
-        table = align_gravity(slam_h5, f, pose_smooth)
+        table = align_gravity(slam_h5, f, pose_smooth, imu)
     with h5py.File(slam_h5, "r") as s:
         ts_s = s["timestamps"][:]
         T_raw = s["T_world_cam"][:]
@@ -826,7 +852,7 @@ def main():
                     help="auto (預設) = 用 02 的手部關鍵點遮掉手 / 前臂, 不在上面取特徵點 (要先跑 02_process.py); none = 不遮罩")
     ap.add_argument("--mask-dilate", type=int, default=15, help="手部遮罩膨脹 [px] (預設 15)")
     ap.add_argument("--mask-hold", type=int, default=5, help="某幀沒偵測到手時沿用前後幾幀內的偵測 (預設 5)")
-    ap.add_argument("--no-imu", action="store_true", help="有 imu.csv 也不用 IMU (純 RGB-D VO)")
+    ap.add_argument("--no-imu", action="store_true", help="追蹤使用純 RGB-D，合併時仍以 IMU 對齊重力")
     ap.add_argument("--imu-min-coverage", type=float, default=0.9,
                     help="RGB-D-Inertial 有位姿的幀比例低於此值 (地圖被重置等) 時自動改跑純 RGB-D (預設 0.9)")
     ap.add_argument("--min-inliers", type=int, default=30,
@@ -852,13 +878,14 @@ def run_one(session: Path, args):
     slam_dir = out / "slam"
     slam_h5 = slam_dir / "slam.h5"
     merge_only = args.merge_only or (args.skip_done and slam_h5.is_file())
+    imu_data = load_imu(session)
     if merge_only:
         if not slam_h5.is_file():
             raise SystemExit(f"找不到 {slam_h5}")
         if not args.merge_only:
             print(f"{slam_h5} 已存在, 不重跑 SLAM (--skip-done)")
     else:
-        run_slam(session, slam_dir, args)
+        run_slam(session, slam_dir, args, imu_data)
 
     h5_path = out / "results.h5"
     if not h5_path.is_file():
@@ -871,7 +898,7 @@ def run_one(session: Path, args):
     except BlockingIOError:
         raise SystemExit(f"{session.name} 正在被 02_process.py 處理中,結束後再執行 04_slam.py \"{session}\" --merge-only")
     try:
-        merge_into_results(slam_h5, h5_path, args.pose_smooth)
+        merge_into_results(slam_h5, h5_path, args.pose_smooth, imu_data)
     finally:
         lock.close()
 

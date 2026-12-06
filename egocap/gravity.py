@@ -57,7 +57,8 @@ def angles_from_up(up_cam: np.ndarray) -> tuple[float, float]:
     """相機座標中的「上」方向 -> (pitch, roll) [度]。"""
     down = -up_cam
     pitch = np.degrees(np.arcsin(np.clip(down[2], -1, 1)))
-    roll = np.degrees(np.arctan2(-down[0], down[1]))
+    # 光軸垂直時沒有可觀測的水平旋轉，避免微小數值誤差造成 roll 跳動。
+    roll = np.degrees(np.arctan2(-down[0], down[1])) if np.hypot(down[0], down[1]) >= 1e-6 else 0.0
     return pitch, roll
 
 
@@ -65,6 +66,9 @@ def rotation_cam_to_world(up_cam: np.ndarray) -> np.ndarray:
     """世界 y 軸 = 下 (-up),z 軸 = 光軸投影到水平面 (yaw = 0)。回傳 R,使 p_world = R @ p_cam。"""
     y = -up_cam / np.linalg.norm(up_cam)
     z = np.array([0.0, 0.0, 1.0]) - y[2] * y
+    if np.linalg.norm(z) < 1e-6:
+        # 光軸垂直時無法定義水平投影，改用影像右軸確定水平方向。
+        z = np.cross([1.0, 0.0, 0.0], y)
     z /= np.linalg.norm(z)
     x = np.cross(y, z)
     return np.stack([x, y, z])  # 列為世界軸在相機座標中的表示

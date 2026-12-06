@@ -12,7 +12,7 @@
            --scale-only 只重跑尺度校正 (不重跑模型, 平滑 / 水平座標跟著更新)。需要 ViDiHand/ 與 CUDA (權重約 6 GB)。
   wilor    逐幀 WiLoR + 深度定 wrist 平移 (舊流程)
 
-深度 = RealSense D435F 硬體深度 (01_record.py 錄的 depth.h5, 讀取時對齊到彩色, 見 egocap/realsense.py open_depth)。
+深度 = RealSense D435IF 硬體深度 (01_record.py 錄的 depth.h5, 讀取時對齊到彩色, 見 egocap/realsense.py open_depth)。
 輸出 data/processed/<session>/results.h5:
   attrs: calib (JSON), alpha, session, depth_source (realsense), hand_model (vidihand_v2 / wilor)
   /K (3,3) 去畸變內參, /resolution, /frame_idx (N,), /timestamps (N,) [s]
@@ -36,11 +36,12 @@
      gripper_width, gripper_width_smooth (N,): 拇指尖-食指尖距離 [m] (無效幀 = NaN)
      height_plane, height_plane_smooth (N,21): 關節到「該幀擬合的桌面平面」的距離 [m] = n·p + d (平面估計失敗 = NaN),
                                                和平滑過的 table_height - y 不同, 手貼桌面時穿透較少
-  /gravity/ (深度圖中的桌面平面, egocap/gravity.py)
+  /gravity/ (IMU 傾角與深度圖桌面, egocap/imu.py、egocap/gravity.py)
      R_world_cam (N,3,3), pitch_deg (N,), roll_deg (N,), up_cam (N,3) 採用值,
-     up_cam_raw (N,3) 逐幀原始 (桌面: 失敗 = NaN), table_height (N,) 相機到桌面距離 [m], table_height_raw (失敗 = NaN),
+     up_cam_raw (N,3) 逐幀來源估計, up_cam_imu (N,3) 同步相機的 IMU 上方向 (缺值 = NaN),
+     table_height (N,) 相機到桌面距離 [m], table_height_raw (失敗 = NaN),
      plane_normal_cam (N,3) 逐幀桌面平面法向量 (朝上, 失敗 = NaN; 與 table_height_raw 合起來 = 該幀平面 n·x + d = 0, d = table_height_raw)
-     attrs source: table; mode: dynamic (逐幀) / median (固定為整段中位數) / 角度數字 (--camera-angle, 預設 median)
+     attrs source: imu / table / fixed; mode: dynamic / median / 角度數字 (--camera-angle auto: IMU 逐幀，舊錄影用桌面中位數)
      (04_slam.py 會改用 SLAM 位姿重寫為 source = slam (頭轉也正確), 原本的估計移到 /gravity/from_02)
   /body/ (由頭 = 相機 + 雙手腕推算的上半身, egocap/body.py; 肩/肘為推算值)
      joints_world (N,9,3), joints_cam (N,9,3); attrs: joint_names, bones, params
@@ -85,7 +86,8 @@ from egocap.calib import Undistorter, load_calib
 from egocap.constants import SIDES
 from egocap.body import BODY_BONES, BODY_JOINTS, BodyParams, body_from_wrists, params_dict
 from egocap.poses import write_poses
-from egocap.gravity import fixed_up, angles_from_up, estimate_up_sequence, rotation_cam_to_world
+from egocap.gravity import fixed_up, angles_from_up, estimate_up_sequence, rotation_cam_to_world, up_from_pitch
+from egocap.imu import camera_up, load_imu
 from egocap.realsense import has_depth, open_depth
 from egocap.smoothing import KFParams, smooth_hand
 
@@ -402,50 +404,73 @@ def replace_dataset(g, name, data, **kw):
 
 
 def parse_camera_angle(v: str):
-    if v in ("median", "dynamic"):
+    if v in ("auto", "median", "dynamic"):
         return v
     try:
         return float(v)
     except ValueError:
-        raise argparse.ArgumentTypeError("須為 median、dynamic 或角度數字 (例如 60)")
+        raise argparse.ArgumentTypeError("須為 auto、median、dynamic 或角度數字 (例如 60)")
 
 
-def estimate_gravity(h5_path: Path, pitch_prior: float, smooth: int, mode="median"):
-    """由每幀深度的桌面平面估計相機 pitch/roll,寫入 /gravity。
-    mode: "median" = 固定為整段估計的中位數 (逐幀雜訊大), "dynamic" = 逐幀, 數字 = 固定往下傾該角度 (roll 0)。
-    固定模式下 table_height 也固定為中位數。之後 04_slam.py 會用 SLAM 位姿改寫成逐幀正確的角度。
-    """
-    src = "table"
+def estimate_gravity(h5_path: Path, pitch_prior: float, smooth: int, mode="auto", imu=None):
+    """以 IMU 估計相機傾角，以深度擬合桌面。舊錄影可由桌面估計傾角。"""
     with h5py.File(h5_path, "r+") as f:
         K, depth = f["K"][:], f["depth"]
-        up_raw, up_s, table_d = estimate_up_sequence(
-            (depth[i] for i in range(len(depth))), K, pitch_prior=pitch_prior, smooth=smooth, max_angle_deg=30.0)
-        table_raw = table_d
-        plane_n = up_raw  # 逐幀桌面平面法向量
+        imu_up = np.full((len(depth), 3), np.nan)
+        if imu is not None:
+            imu_up = camera_up(imu, f["timestamps"][:], int(f.attrs.get("rotate_cw", 0)))
+        imu_ok = np.isfinite(imu_up).all(axis=1)
+        has_imu = imu_ok.any()
+        if imu is not None and imu.required and not has_imu:
+            raise SystemExit("[gravity] D435IF 的 IMU 沒有可與彩色影格對齊的重力估計")
+        if mode == "auto":
+            mode = "dynamic" if has_imu else "median"
+        fixed = isinstance(mode, (int, float))
+        src = "fixed" if fixed else ("imu" if has_imu else "table")
+        priors = np.where(imu_ok[:, None], imu_up, up_from_pitch(pitch_prior))
+        plane_n, table_up, table_raw = estimate_up_sequence(
+            (depth[i] for i in range(len(depth))), K, pitch_prior=pitch_prior, smooth=smooth,
+            up_priors=priors, max_angle_deg=30.0)
+        up_raw = imu_up if has_imu else plane_n
+        up_s = up_raw
+        table_d = table_raw
         if mode != "dynamic":
-            up_s = np.tile(fixed_up(up_raw, None if mode == "median" else mode, pitch_prior), (len(up_s), 1))
-            # 固定角度時桌面距離也取中位數 (平面距離與角度一起估計,逐幀值同樣有雜訊)
-            table_d = np.full_like(table_raw, np.nanmedian(table_raw))
+            up_s = np.tile(fixed_up(up_raw, mode if fixed else None, pitch_prior), (len(depth), 1))
+            finite_d = table_raw[np.isfinite(table_raw)]
+            table_d = np.full_like(table_raw, np.median(finite_d) if len(finite_d) else np.nan)
+        elif not has_imu:
+            up_s = table_up
+        elif not imu_ok.all():
+            # 沒有對應樣本的影格沿用最近的 IMU 方向，原始量測仍保留 NaN。
+            ts = f["timestamps"][:]
+            present = ts[imu_ok]
+            hi = np.clip(np.searchsorted(present, ts), 0, len(present) - 1)
+            lo = np.maximum(hi - 1, 0)
+            nearest = np.where(np.abs(ts - present[lo]) <= np.abs(ts - present[hi]), lo, hi)
+            up_s = imu_up[imu_ok][nearest]
         ang = np.array([angles_from_up(u) for u in up_s])
         if "gravity" in f:  # 含 04_slam.py 改寫的 SLAM 版本 (/gravity/from_02 等), 整組重寫
             del f["gravity"]
         g = f.require_group("gravity")
         has_slam = "slam/T_world_cam" in f
-        g.attrs["method"] = "RANSAC 桌面平面 (深度圖), 滑動中位數平滑"
+        g.attrs["method"] = {"imu": "時間同步的陀螺儀與加速度計互補濾波",
+                             "table": "RANSAC 桌面平面 (深度圖), 滑動中位數平滑",
+                             "fixed": "手動指定傾角"}[src]
         g.attrs["source"] = src
         g.attrs["mode"] = str(mode)
         g.attrs["pitch_prior_deg"] = pitch_prior
         g.attrs["smooth_frames"] = smooth
+        g.attrs["imu_coverage"] = float(imu_ok.mean())
         data = {"up_cam_raw": up_raw, "up_cam": up_s, "table_height": table_d, "table_height_raw": table_raw,
                 "R_world_cam": np.stack([rotation_cam_to_world(u) for u in up_s]),
                 "pitch_deg": ang[:, 0], "roll_deg": ang[:, 1], "plane_normal_cam": plane_n}
+        if imu is not None:
+            data["up_cam_imu"] = imu_up
         for k, v in data.items():
             replace_dataset(g, k, v.astype(np.float32))
-    ang_raw = np.array([angles_from_up(u) for u in up_raw if np.isfinite(u).all()])
     label = {"median": "固定 (整段中位數)", "dynamic": "逐幀"}.get(mode, f"固定 {mode}°")
-    print(f"[gravity] 相機角度 (桌面平面, {label}): pitch {np.median(ang[:, 0]):.1f}°, roll {np.median(ang[:, 1]):.1f}° "
-          f"(逐幀 pitch std {ang_raw[:, 0].std():.1f}°, roll std {ang_raw[:, 1].std():.1f}°), "
-          f"相機距桌面 {np.nanmedian(table_raw):.2f} m, 桌面估計失敗 {np.isnan(table_raw).mean():.0%}")
+    print(f"[gravity] 相機角度 ({src}, {label}): pitch {np.median(ang[:, 0]):.1f}°, roll {np.median(ang[:, 1]):.1f}°，"
+          f"IMU 涵蓋率 {imu_ok.mean():.0%}，桌面估計失敗 {np.isnan(table_raw).mean():.0%}")
     if has_slam:
         print("[gravity] results.h5 已有 /slam: 執行 python3 04_slam.py <session> --merge-only 改用 SLAM 位姿的逐幀相機角度")
 
@@ -563,10 +588,10 @@ def main():
     gv.add_argument("--gravity-only", action="store_true", help="只對既有 results.h5 重新估計相機角度")
     gv.add_argument("--pitch-prior", type=float, default=45.0,
                     help="估計桌面時的預期傾角 (只接受與其相差 30° 以內的水平面)")
-    gv.add_argument("--camera-angle", type=parse_camera_angle, default="median",
-                    metavar="{median,dynamic,DEG}",
-                    help="median (預設) = 固定為整段估計的中位數; dynamic = 逐幀估計; 數字 = 固定往下傾該角度, 例如 60 "
-                         "(04_slam.py 之後會改用 SLAM 位姿的逐幀角度)")
+    gv.add_argument("--camera-angle", type=parse_camera_angle, default="auto",
+                    metavar="{auto,median,dynamic,DEG}",
+                    help="auto = 有 IMU 時逐幀，舊錄影用桌面中位數；median = 整段中位數；"
+                         "dynamic = 逐幀；數字 = 手動固定俯角。04 會以重力對齊後的 SLAM 位姿更新。")
     gv.add_argument("--angle-smooth", type=int, default=15, help="dynamic 模式的角度滑動中位數視窗 [幀]")
     bd = ap.add_argument_group("身體骨架 (推算)")
     bd.add_argument("--no-body", action="store_true")
@@ -607,9 +632,12 @@ def run_one(session: Path, args, batch: bool = False):
 
 def _run_one(session: Path, out: Path, h5_path: Path, args):
     only = args.smooth_only or args.scale_only or args.gravity_only or args.body_only
+    imu = None
     if not only:
         if h5_path.exists() and not args.redo:
             raise SystemExit(f"{h5_path} 已存在 (--redo 重跑, --smooth-only 只重跑平滑)")
+        if not args.no_gravity:
+            imu = load_imu(session)
         process(session, out, args)
         if args.hand_model == "vidihand":
             apply_depth_scale(h5_path, args)
@@ -628,7 +656,9 @@ def _run_one(session: Path, out: Path, h5_path: Path, args):
         with h5py.File(h5_path, "r") as f:
             has_gravity = "gravity/R_world_cam" in f
         if args.gravity_only or not (args.smooth_only or args.scale_only) or not has_gravity:
-            estimate_gravity(h5_path, args.pitch_prior, args.angle_smooth, args.camera_angle)
+            if only:
+                imu = load_imu(session)
+            estimate_gravity(h5_path, args.pitch_prior, args.angle_smooth, args.camera_angle, imu)
         apply_gravity(h5_path)
         apply_hand_height(h5_path)
 

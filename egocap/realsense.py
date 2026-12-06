@@ -1,7 +1,6 @@
-"""Intel RealSense D435F: 彩色 + 硬體深度 (pyrealsense2)。
+"""Intel RealSense D435IF: 彩色、硬體深度與 IMU (pyrealsense2)。
 
-D435F = D435 + 雙目 IR 鏡頭加裝 IR 帶通濾片 (深度較穩), 沒有 IMU; D435IF = D435F + IMU (BMI055: 陀螺儀 200/400 Hz,
-加速度計 63/250 Hz), 有 IMU 時 01_record.py 另外錄 imu.csv, 04_slam.py 用來跑 RGB-D-Inertial。
+D435IF 內建 IMU。02 用 IMU 估計相機傾角，04 用同一時間軸的 IMU 對齊 SLAM 世界，也可用於 RGB-D-Inertial。
 錄影 (01_record.py) 時:
   video.mp4      彩色 (BGR, 原廠標定為無畸變 pinhole)
   depth.h5       /depth (N,Hd,Wd) uint16 [mm], 深度相機原始座標 (attrs aligned_to = "depth"), 與 video.mp4 逐幀對應;
@@ -11,7 +10,7 @@ D435F = D435 + 雙目 IR 鏡頭加裝 IR 帶通濾片 (深度較穩), 沒有 IMU
                  rs_depth_frame 不變 = 深度沒有更新 (pipeline 會重複給最後一張深度)
                  t = 彩色影格硬體時間戳 (global time, 已換成 time.monotonic 時鐘) - t0
   calib.json     由裝置原廠內參產生 (model pinhole, dist 0), 不需要另外標定
-  imu.csv        (有 IMU 時) t, sensor, x, y, z: sensor 0 = 陀螺儀 [rad/s], 1 = 加速度計 [m/s^2], 原廠 IMU 座標;
+  imu.csv        t, sensor, x, y, z: sensor 0 = 陀螺儀 [rad/s], 1 = 加速度計 [m/s^2], 原廠 IMU 座標;
                  t 與 timestamps.csv 同時間軸 (同一個 global time 換成 monotonic - t0)。
                  meta.json 的 imu: T_imu_color (p_imu = T @ p_color, 原廠外參), 取樣率, 樣本數
 """
@@ -52,6 +51,23 @@ def list_devices() -> list[dict]:
     return out
 
 
+def select_d435if(devices: list[dict], serial: str | None = None) -> str:
+    """自動選 D435IF。裝置若通報 D435I，須由使用者指定實體 D435IF 的序號。"""
+    if serial is not None:
+        for device in devices:
+            model = device.get("name", "").upper().split()
+            if device.get("serial_number") == serial and {"D435IF", "D435I"}.intersection(model):
+                return serial
+        raise SystemExit(f"序號 {serial} 找不到可錄製 IMU 的 RealSense D435IF")
+    matches = [device["serial_number"] for device in devices
+               if device.get("serial_number") and "D435IF" in device.get("name", "").upper().split()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise SystemExit("接了多台 D435IF，請用 --serial 指定錄影裝置")
+    raise SystemExit("找不到名稱為 D435IF 的 RealSense。若實體 D435IF 通報為 D435I，請用 --serial 指定其序號")
+
+
 def host_clock_offset(n=20) -> float:
     """time.time() - time.monotonic() (取兩次 monotonic 間隔最小的一次)。RealSense global time 為系統時鐘 [ms]。"""
     best = None
@@ -74,13 +90,12 @@ def _extrinsics(src, dst) -> np.ndarray:
 
 
 class RealSenseCamera:
-    """開啟 D435F: 彩色 (bgr8) + 深度 (z16, 深度相機原始座標, 不對齊)。
+    """開啟 D435IF: 彩色 (bgr8)、原始深度 (z16) 與 motion sensor callback。
     read() -> (ok, bgr, depth_mm uint16 (Hd, Wd), info)。對齊參數見 depth_attrs()。
-    imu=True 且裝置有 IMU (D435IF / D435i) 時另外開陀螺儀 + 加速度計 (motion sensor callback),
-    樣本用 imu_samples() 取出; self.imu_info = None 表示沒有 IMU。"""
+    陀螺儀與加速度計樣本用 imu_samples() 取出。"""
 
     def __init__(self, serial=None, size=(640, 480), depth_size=(640, 480), fps=30, exposure=None, gain=None,
-                 emitter=True, preset=None, imu=True):
+                 emitter=True, preset=None):
         rs = _rs()
         self.rs = rs
         devs = list_devices()
@@ -88,8 +103,7 @@ class RealSenseCamera:
             raise SystemExit("找不到 RealSense 裝置 (USB 線/埠? rs-enumerate-devices 檢查)")
         self.pipe = rs.pipeline()
         cfg = rs.config()
-        if serial:
-            cfg.enable_device(serial)
+        cfg.enable_device(select_d435if(devs, serial))
         W, H = size
         cfg.enable_stream(rs.stream.color, W, H, rs.format.bgr8, int(fps))
         cfg.enable_stream(rs.stream.depth, depth_size[0], depth_size[1], rs.format.z16, int(fps))
@@ -143,41 +157,36 @@ class RealSenseCamera:
         self.T_color_depth = _extrinsics(ds, cs)
         self.clock_offset = host_clock_offset()
         self.warned_domain = False
-        self.imu_info = None
         self._imu_sensor = None
         self._imu_buf = []
         self._imu_lock = threading.Lock()
-        if imu:
+        try:
             self._start_imu(dev, cs)
+        except RuntimeError as exc:
+            self.release()
+            raise SystemExit(f"D435IF 的 IMU 無法啟動，停止錄影：{exc}") from exc
 
     def _start_imu(self, dev, color_profile):
-        """有 motion sensor 時以 callback 開陀螺儀 (最高 200 Hz 以上取最低的 >= 200) + 加速度計 (取最高頻率)。
-        時間戳用 global time (和彩色同一時間軸)。失敗只警告, 照常錄影。"""
+        """開陀螺儀 (至少 200 Hz 的最低頻率) 與加速度計 (最高頻率)。時間戳與彩色使用同一時鐘。"""
         rs = self.rs
         sensor = next((s for s in dev.query_sensors() if s.is_motion_sensor()), None)
         if sensor is None:
-            print("[imu] 裝置沒有 IMU (D435F), 不錄 IMU")
-            return
-        try:
-            profs = [p.as_motion_stream_profile() for p in sensor.get_stream_profiles() if p.is_motion_stream_profile()]
-            gyro = [p for p in profs if p.stream_type() == rs.stream.gyro]
-            acc = [p for p in profs if p.stream_type() == rs.stream.accel]
-            if not gyro or not acc:
-                print("[imu] 找不到陀螺儀 / 加速度計串流, 不錄 IMU")
-                return
-            g = min((p for p in gyro if p.fps() >= 200), key=lambda p: p.fps(), default=max(gyro, key=lambda p: p.fps()))
-            a = max(acc, key=lambda p: p.fps())
-            if sensor.supports(rs.option.global_time_enabled):
-                sensor.set_option(rs.option.global_time_enabled, 1)
-            if sensor.supports(rs.option.enable_motion_correction):  # 套用寫在裝置裡的 IMU 校正 (rs-imu-calibration)
-                sensor.set_option(rs.option.enable_motion_correction, 1)
-            T_imu_color = _extrinsics(color_profile, a)
-            sensor.open([g, a])
-            sensor.start(self._on_imu)
-        except RuntimeError as e:
-            print(f"[warn] IMU 無法啟動 ({e}), 不錄 IMU")
-            return
+            raise RuntimeError("找不到 motion sensor")
+        profs = [p.as_motion_stream_profile() for p in sensor.get_stream_profiles() if p.is_motion_stream_profile()]
+        gyro = [p for p in profs if p.stream_type() == rs.stream.gyro]
+        acc = [p for p in profs if p.stream_type() == rs.stream.accel]
+        if not gyro or not acc:
+            raise RuntimeError("找不到陀螺儀與加速度計串流")
+        g = min((p for p in gyro if p.fps() >= 200), key=lambda p: p.fps(), default=max(gyro, key=lambda p: p.fps()))
+        a = max(acc, key=lambda p: p.fps())
+        if sensor.supports(rs.option.global_time_enabled):
+            sensor.set_option(rs.option.global_time_enabled, 1)
+        if sensor.supports(rs.option.enable_motion_correction):  # 套用寫在裝置裡的 IMU 校正 (rs-imu-calibration)
+            sensor.set_option(rs.option.enable_motion_correction, 1)
+        T_imu_color = _extrinsics(color_profile, a)
+        sensor.open([g, a])
         self._imu_sensor = sensor
+        sensor.start(self._on_imu)
         self.imu_info = {"gyro_hz": float(g.fps()), "accel_hz": float(a.fps()), "T_imu_color": T_imu_color.tolist(),
                          "sensor": "0 = gyro [rad/s], 1 = accel [m/s^2]"}
         print(f"[imu] 陀螺儀 {g.fps()} Hz + 加速度計 {a.fps()} Hz")
@@ -197,7 +206,7 @@ class RealSenseCamera:
 
     def imu_samples(self) -> np.ndarray:
         """取出 (並清空) 目前累積的 IMU 樣本: (M, 5) [t (monotonic 時鐘 [s]), sensor, x, y, z], 依時間排序。
-        時間戳不是 global / system time (無法對到彩色) 時回傳空陣列並警告一次。"""
+        只保留可對到彩色的 global / system time 樣本。"""
         with self._imu_lock:
             buf, self._imu_buf = self._imu_buf, []
         if not buf:
@@ -207,8 +216,7 @@ class RealSenseCamera:
             if not getattr(self, "_warned_imu_domain", False):
                 print("[warn] IMU 時間戳是相機內部時鐘 (沒有 global time), 對不到彩色時間軸, 丟棄 IMU 樣本")
                 self._warned_imu_domain = True
-            return np.zeros((0, 5))
-        a = a[:, :5]
+        a = a[~a[:, 5].astype(bool), :5]
         a[:, 0] = a[:, 0] / 1000.0 - self.clock_offset
         return a[np.argsort(a[:, 0], kind="stable")]
 
@@ -277,6 +285,9 @@ class RealSenseCamera:
         if self._imu_sensor is not None:
             try:
                 self._imu_sensor.stop()
+            except RuntimeError:
+                pass
+            try:
                 self._imu_sensor.close()
             except RuntimeError:
                 pass

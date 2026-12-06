@@ -1,24 +1,15 @@
-# EgoCap_V3：頭戴 RealSense D435F → 手部 3D + 上半身 + 相機 6DoF 軌跡 (RGB-D VO)
+# EgoCap_V3：頭戴 RealSense D435IF → 手部 3D、上半身與相機 6DoF 軌跡
 
-頭戴的 **Intel RealSense D435F** 錄影 (彩色 + 硬體深度),離線產生:
+以 **Intel RealSense D435IF** 錄製彩色、硬體深度與內建 IMU，離線產生以下結果。
 
-- **深度圖**:D435F 主動紅外線雙目的硬體深度,錄影時存原始深度,處理時在 PC 上對齊到彩色相機
-- **雙手 21 關節 3D** (metric, 相機座標與水平座標):ViDiHand2 手形 (整段影片重建) + RealSense 深度逐段校正 metric 尺度 + KF/RTS 平滑 + 骨長鎖定 (`--hand-model wilor` = 舊的逐幀 WiLoR)
-- **相機 pitch/roll** (重力方向):深度圖桌面平面 + SLAM 位姿 (頭部水平約束)
-- **推算的上半身骨架**:頭 (= 相機) + 雙手腕 → 頸、肩、肘、骨盆
-- **相機 6DoF 軌跡**:ORB-SLAM3 **RGB-D 視覺里程計 (VO)**,只用影像 + 深度,直接 metric 尺度
-- 全部結果用 Rerun 可視化
+- 深度圖。錄影保留原始深度，處理時對齊到彩色相機。
+- 雙手各 21 個 3D 關節。ViDiHand2 重建整段影片，以深度校正尺度，再做 KF/RTS 平滑與骨長鎖定。也可使用 `--hand-model wilor`。
+- 相機俯仰與滾轉。用同步的陀螺儀與加速度計估計重力方向，深度桌面用於桌高。
+- 推算的上半身骨架。用相機與雙手腕推算頸、肩、肘與骨盆。
+- 相機 6DoF 軌跡。ORB-SLAM3 使用 RGB-D-Inertial，追蹤覆蓋率不足時改用純 RGB-D。合併時用 IMU 將軌跡轉至 z 朝上。
+- Rerun 可視化。將彩色影像、深度、手部骨架與相機軌跡寫入 `viz.rrd`。
 
-> **D435F = D435 + IR 帶通濾片,沒有 IMU**。
->
-> 2026-10-30 改為純 VO 方案:D435IF 內建 IMU 的錄影 (`imu.csv`)、VIO (`--mode rgbd-imu/auto`)、IMU 重力
-> (`--gravity-source`)、Kalibr 工具 (`tools/kalibr_*.py`、`egocap/imu.py`) 已移除;舊錄影的 `imu.csv` 會被忽略,其餘照常處理。
-> 移除前的程式碼備份在 `../EgoCap_V3_code_backup_20261030_pre_vo.tgz`。
->
-> 2026-12-03 起 IMU 改回**選用**:D435IF 錄影時 `01_record.py` 另存新格式的 `imu.csv` (`t,sensor,x,y,z`,`--no-imu` 關閉),
-> `04_slam.py` 有它時先跑 RGB-D-Inertial,位姿涵蓋率 < `--imu-min-coverage` (預設 90%) 時自動改跑純 RGB-D。
-> 舊格式的 `imu.csv` 仍然忽略。04 另外加了**手部遮罩** (手 / 前臂上不取特徵點) 與**位姿品質門檻** (見 2.2.3)。
-> 舊 icspring USB 相機、Depth Pro 深度與單目 SLAM 也已移除,舊相機的錄影 (沒有 `depth.h5`) 不能再處理。
+新錄影需要可用的 D435IF IMU。舊 RealSense 錄影若無相容的 IMU 資料，會沿用深度桌面及頭部水平約束。
 
 ## 目錄
 
@@ -50,15 +41,15 @@
  │ 1.3  RealSense udev 規則                                                  │
  └──────────────────────────────────────────────────────────────────────────┘
                  每次錄影 (第二部分)
- 01_record.py [--usb-cam]   → data/raw/<ts>/{video.mp4, depth.h5, timestamps.csv, calib.json, meta.json,
+ 01_record.py [--usb-cam]   → data/raw/<ts>/{video.mp4, depth.h5, timestamps.csv, imu.csv, calib.json, meta.json,
                                            usb_video.mp4, usb_timestamps.csv}
  02_process.py              → data/processed/<ts>/results.h5   (手部 / 重力 / 上半身)
- 04_slam.py                 → data/processed/<ts>/slam/ + results.h5 /slam   (RGB-D VO)
+ 04_slam.py                 → data/processed/<ts>/slam/ + results.h5 /slam   (RGB-D / RGB-D-Inertial，IMU 重力)
  03_visualize.py --spawn    → data/processed/<ts>/viz.rrd      (Rerun)
 ```
 
-所有腳本不給 session 參數時都處理**最新一次錄影**。`04` 要用 `02` 的桌面平面把軌跡轉正 (z 朝上),
-順序為 `01 → 02 → 04 → 03` (`04` 也要 `02` 的手部關鍵點做手部遮罩;`04` 先跑時沒有遮罩,相機位姿會被手的運動帶偏,建議 02 之後重跑 04)。
+02、04 預設處理最新 raw session，03 預設處理最新已有結果的 session。
+建議順序為 `01 → 02 → 04 → 03`。04 讀取同一份 IMU 對齊重力，並使用 02 的手部關鍵點遮罩。先跑 04 時可在 02 完成後用 `--merge-only` 合併，要補手部遮罩則需重跑追蹤。
 
 **選擇 session (02 / 03 / 04 共用)**:`data/raw/` 下可以再分任務資料夾 (`data/raw/<任務>/<session>/`),
 輸出照同樣的結構放到 `data/processed/<任務>/<session>/` (舊的 `data/raw/<session>/` 平放也照常支援)。
@@ -82,15 +73,15 @@ python3 02_process.py --task BANANA && python3 04_slam.py --task BANANA --skip-d
 ## 1.2 硬體與檔案結構
 
 **硬體**
-- 相機:**Intel RealSense D435F** (彩色 rolling shutter 69°x42°;深度為 IR 雙目 + 投射器,IR 鏡頭有帶通濾片;D435F 沒有 IMU,D435IF 有 (BMI055,`imu.csv`))。
-  預設彩色 640x480 @ 30 fps + 深度 640x480 (處理時對齊到彩色);深度可量範圍約 0.2 ~ 3 m (手太靠近鏡頭 < 0.2 m 會沒有深度)。
-  **請接 USB 3 埠/線**:USB 2 只支援部分模式且容易掉幀 (錄影時會印警告;目前這台 (序號 332322070356) 接在 USB 2.1)
+- 相機使用 **Intel RealSense D435IF**，預設錄製 640 × 480、30 fps 的彩色與深度，另錄內建 IMU。
+  同時接多台相機，或實體 D435IF 在 SDK 中通報為 D435I 時，使用 `01_record.py --serial <D435IF 序號>` 指定裝置。
+  建議以 USB 3 連線。手距鏡頭小於約 0.2 m 時可能缺少深度。
 - 額外 USB 相機 (選用,UVC,例如 20 fps):只錄 RGB 影片 (`--usb-cam`),和 RealSense 同一時間軸,不參與 02/03/04 處理
 
 **檔案**
 ```
 01_record.py ~ 04_slam.py      主流程
-egocap/        共用模組 (realsense, calib, hands, smoothing, gravity, body, constants, usbcam)
+egocap/        共用模組 (realsense, calib, imu, hands, smoothing, gravity, body, constants, usbcam)
 tools/         pi_server.py (手機控制樹莓派錄影), pull_pi.py (拉回錄影)
 slam/          ORB-SLAM3 包裝 (egocap_slam.cc: RGB-D / RGB-D-Inertial + 手部遮罩, patch, build_all.sh, deps/, build/)
 ORB_SLAM3/     ORB-SLAM3 原始碼 (編譯時套 slam/orbslam3_egocap*.patch: 輸出 / 第二輪介面、_mask = ORBextractor 遮罩、
@@ -128,7 +119,7 @@ bash slam/build_all.sh        # -> slam/build/egocap_slam
 `build_all.sh` 會對 `ORB_SLAM3/` 套用 `slam/orbslam3_egocap.patch`
 (改 C++14 + 新增 `System::SaveTrajectoryEgoCap`,輸出重力對齊的每幀位姿與地圖點)。
 
-**相機內參不需要標定**:`01_record.py` 直接讀 D435F 的原廠彩色內參 (pinhole、無畸變),
+**相機內參不需要標定**:`01_record.py` 直接讀 D435IF 的原廠彩色內參 (pinhole、無畸變),
 寫進每個 session 的 `calib.json`。**做到這裡就可以開始錄影**。
 
 ---
@@ -140,22 +131,14 @@ bash slam/build_all.sh        # -> slam/build/egocap_slam
 ```bash
 cd ~/Desktop/Data-pipeline/egocap
 
-python3 01_record.py                                           # 1. 錄影 (彩色 + 深度)
-python3 02_process.py 2>&1 | tee process.log                   # 2. 手部 / 重力 (桌面平面) / 上半身
-python3 04_slam.py                                             # 3. 相機軌跡 (RGB-D VO),並以 SLAM 位姿改寫重力
+python3 01_record.py                                           # 1. 錄影 (彩色、深度、IMU)
+python3 02_process.py 2>&1 | tee process.log                   # 2. 手部 / IMU 重力 / 上半身
+python3 04_slam.py                                             # 3. 相機軌跡與 IMU 重力對齊
 python3 03_visualize.py --spawn                                # 4. 開 Rerun
 ```
-- 02 的桌面平面重力預設固定為整段中位數 (逐幀雜訊大);頭會明顯點頭時可加 `--camera-angle dynamic`。
-- 04 會用 02 寫入的 `/gravity` 把軌跡轉成 z 朝上,所以 **02 要先於 04** (反過來時補 `04_slam.py <session> --merge-only`)。
-- 04 估重力分兩種情況:
-  - 頭有左右轉:頭戴相機很少歪頭,影像 x 軸一直接近水平,「上」= 與所有幀 x 軸都垂直的方向 (水平約束);再以它找桌面,
-    桌面與水平約束差 8° 以內時改用桌面法向量 (較精確),否則只用水平約束 (沒有桌面高度)。
-    只靠桌面平面時,平視的錄影容易把前方的牆 / 螢幕當成桌面 (實測 20261029_101308 錯了約 70°)。
-  - 頭幾乎不動:把 02 的逐幀桌面平面轉到 SLAM 世界,找出多數幀一致的桌面 (剔除抓錯平面的幀、跳過要歪頭 15° 以上才說得通的平面),
-    再以它重新擬合每幀深度圖。
-  兩種情況最後都**改寫 `/gravity`**:每幀相機角度 = SLAM 位姿推出的 `R_wc^T z`、相機距桌面 = 相機高度 − 桌面 z。
-  02 的固定角度在頭轉時會讓 03 的點雲與桌面格線歪掉 (實測差中位數 14°、最大 42°),改寫後逐幀桌面與水平只差約 0.8°。
-  02 原本的估計保留在 `/gravity/from_02`;之後若重跑 `02 --gravity-only`,要再跑 `04_slam.py <session> --merge-only`。
+- 02 融合陀螺儀與加速度計，用原廠 IMU 到彩色相機的旋轉外參把上方向轉到相機座標，再依時間戳取得逐幀俯仰與滾轉。深度用於找符合此方向的桌面。
+- 04 將同步 IMU 上方向轉入 SLAM 世界，從跨幀一致的方向估計 z 軸。世界桌面高度由深度平面估計，缺少桌面時仍可用 IMU 對齊軌跡。
+- 合併後，04 以有效位姿改寫 `/gravity`，保留 02 的原始結果於 `/gravity/from_02`。重跑 `02 --gravity-only` 後，可接著跑 `04 --merge-only` 更新對齊與衍生資料。已有相容 IMU 與軌跡的舊 session 也可直接用 `04 --merge-only` 更新。
 
 ## 2.2 各步驟說明
 
@@ -174,7 +157,8 @@ python3 03_visualize.py --spawn                                # 4. 開 Rerun
     另有 `t_hw_ms` (原始) / `t_arrival` (主機收到時間) / `rs_frame` (裝置幀號,不連續處 = 掉幀) /
     `rs_depth_frame` (深度幀號,不變 = 深度沒有更新,錄影時會印 `[warn] 深度沒有更新`;`meta.json` 的 `depth_stale_frames`)。精確的每幀時間以此為準。
   - `calib.json`:裝置原廠彩色內參 (pinhole、無畸變) + 序號、`T_color_depth`。
-  - `meta.json`:實際 FPS、`camera_settings` (曝光等)、`t0_monotonic`、`depth_stale_frames`。
+  - `imu.csv` 記錄 `t,sensor,x,y,z`。陀螺儀為 sensor 0（rad/s），加速度計為 sensor 1（m/s²），時間與彩色影格共用基準。
+  - `meta.json` 保存實際 FPS、相機設定、深度重複幀數，以及 `imu.T_imu_color`（彩色相機轉到 IMU 的原廠外參）與取樣資訊。
   - `usb_video.mp4` + `usb_timestamps.csv` (有 `--usb-cam` 時):額外 USB 相機的 RGB 影片 (自己的 FPS,和 `video.mp4` **不是逐幀對應**)。
     `usb_timestamps.csv` 的 `t` 和 `timestamps.csv` 同一時間軸 (0 = RealSense 第一幀,早於它的 USB 影格為負值),
     用 `t` 找最近的幀即可對齊;`t_source` = `v4l2` (核心 buffer 時間戳) 或 `arrival` (主機收到時間)。
@@ -191,8 +175,7 @@ python3 03_visualize.py --spawn                                # 4. 開 Rerun
   網頁可勾選「同時錄 USB 相機」,從自動偵測的清單 (`/dev/v4l/by-id/*-video-index0`, 排除 RealSense) 選裝置,並設定解析度 / FPS (= `--usb-cam/--usb-size/--usb-fps`)。
 
 **錄影時的動作要求**
-- 手盡量在相機前 **0.25~1 m** (D435F 低於約 0.2 m 量不到深度),畫面中要有桌面 (用來估計相機角度與桌面高度)。
-- 錄影中頭左右轉一下,04 可以用水平約束估計重力 (較可靠)。
+- 手盡量在相機前 **0.25–1 m**。需要離桌高度時，讓桌面出現在深度影像中。
 - 避免對著白牆等低紋理畫面,動作不要太快 (彩色相機是 rolling shutter)。
 
 ### 2.2.2 處理 (02_process.py)
@@ -235,9 +218,7 @@ python3 03_visualize.py --spawn                                # 4. 開 Rerun
 - **位姿品質門檻**:第二輪比對失敗 (`refine_status` 2) 或 inliers < `--min-inliers` (30) 的幀不可靠 (以前會保留第一輪位姿,
   而那正是跳掉的位姿);前後都有可靠位姿且缺口 ≤ `--max-gap` (0.5 s) 時以 SE(3) 內插補上,更長的缺口 = 沒有位姿
   (`valid` False,轉檔時在那裡切段)。slam.h5 `/pose_quality` (0 無 / 不可靠、1 可靠、2 內插)、`/T_world_cam_ungated`。
-- **IMU** (有新格式 `imu.csv` 時):陀螺儀時間為準、加速度計線性內插 → `slam/imu.csv`;`IMU.T_b_c1` = 原廠 IMU ← 彩色外參,
-  雜訊參數同 ORB-SLAM3 的 RealSense_D435i.yaml,`IMU.fastInit 1` (坐著錄影時頭部加速度太小,原版永遠等不到初始化)。
-  ORB-SLAM3 的 RGB-D-Inertial 在 IMU 完整初始化前追蹤一失敗會**重置整張地圖**,所以涵蓋率不足時自動改跑純 RGB-D (`--no-imu` 直接不用)。
+- **IMU 追蹤**以陀螺儀時間為準，內插加速度後寫入 `slam/imu.csv`，並以原廠外參設定 `IMU.T_b_c1`。位姿涵蓋率不足時改用純 RGB-D 追蹤。`--no-imu` 也可直接選純 RGB-D 追蹤，合併時仍使用可用的 IMU 對齊重力。
 - 原始輸出在 `data/processed/<session>/slam/` (`settings.yaml`、`trajectory.txt`、`map_points.txt`、`slam.h5`…);
   若 results.h5 已存在,會同時寫入 `/slam`。
 - **`02_process.py --redo` 會重寫 results.h5 (`/slam` 會消失),之後執行 `04_slam.py <session> --merge-only` 補回** (不必重跑 SLAM)。
@@ -246,8 +227,7 @@ python3 03_visualize.py --spawn                                # 4. 開 Rerun
 **RGB-D VO 細節**:輸入彩色灰階影格 + 對齊的硬體深度 (mm,`RGBD.DepthMapFactor 1000`)。
 虛擬基線 `Stereo.b = 0.05` m (D435 基線),`--th-depth` (預設 40) x 0.05 m = 2 m 以內的深度當「近點」直接三角化,
 更遠的特徵只當單目觀測。
-- 重力:頭部水平約束 / SLAM 世界中一致的桌面平面 (見 2.1),並以 SLAM 位姿改寫 `/gravity`
-  (`source = slam`,02 原本的在 `/gravity/from_02`;`/slam` attrs `table_z` = 桌面在世界的 z)。來源記在 `up_source`;`--merge-only` 可重做。
+- 以 IMU 對齊時，`/slam` 與 `/gravity` 的 `up_source` 為 `imu`。`/slam` 的 `imu` 屬性標示追蹤器是否使用 IMU，`table_z` 保存 SLAM 世界中的桌面高度。
 - 執行後會印「後端最佳化對即時位姿的修正」(slam.h5 attrs `opt_correction_rms/max`,相對軌跡範圍):接近 0 代表錄影沒有回到
   先前看過的場景、沒有閉環發生。
 
@@ -304,7 +284,7 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 | `--usb-size W H` | 驅動預設 | USB 相機解析度 |
 | `--usb-fps F` | 20 | USB 相機 FPS |
 | `--usb-fourcc CC` | MJPG | USB 相機像素格式 (MJPG 頻寬小,`""` = 驅動預設) |
-| `--serial SN` | 第一台 | 指定 RealSense 序號 (接多台時) |
+| `--serial SN` | 自動選 D435IF | 接多台時或 SDK 將實體 D435IF 通報為 D435I 時，指定其序號 |
 | `--rs-size W H` | 640 480 | 彩色解析度 (處理時深度對齊到這個解析度) |
 | `--rs-depth-size W H` | 640 480 | 深度感測器解析度 (USB 3 時 848 480 最準) |
 | `--fps F` | 30 | 要求的相機 FPS |
@@ -328,7 +308,7 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 | `--stride K` | 1 | 每 K 幀處理一幀 |
 | `--calib FILE` | session 的 calib.json | 覆寫相機內參 |
 | `--rotate-cw 0\|90\|180\|270` | meta.json 的值 | 相機裝歪時順時鐘旋轉影像 |
-| `--alpha A` | 0 | 去畸變裁切 (0 = 無黑邊,1 = 保留全部像素);D435F 原廠內參無畸變,實際上沒有作用 |
+| `--alpha A` | 0 | 去畸變裁切 (0 = 無黑邊,1 = 保留全部像素);D435IF 原廠內參無畸變,實際上沒有作用 |
 | `--hand-model vidihand\|wilor` | vidihand | 手部模型 (見上) |
 | `--max-depth M` | 2.0 | 手部對齊 / 尺度校正採用的最大深度 [m] |
 | `--skin-offset M` | 0.01 | 深度量到皮膚表面,關節中心再往後的距離 [m] |
@@ -359,7 +339,7 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 **重力 / 相機角度**
 | 參數 | 預設 | 意義 |
 |---|---|---|
-| `--camera-angle median\|dynamic\|DEG` | median | median = 固定為整段中位數;dynamic = 逐幀估計;數字 = 固定往下傾該角度 (roll 0),例如 `60` (04 之後會改用 SLAM 位姿的逐幀角度) |
+| `--camera-angle auto\|median\|dynamic\|DEG` | auto | auto 有 IMU 時用逐幀估計，舊錄影用桌面中位數。median 取整段中位數，dynamic 採逐幀估計，數字手動指定俯角 |
 | `--angle-smooth N` | 15 | dynamic 模式的角度滑動中位數視窗 [幀] |
 | `--pitch-prior DEG` | 45 | 估計桌面時的預期傾角 (只接受相差 30° 以內的水平面) |
 | `--gravity-only` | — | 只對既有 results.h5 重新估計相機角度 / 水平座標 |
@@ -388,7 +368,7 @@ rerun data/processed/<session>/viz.rrd              # 直接開已產生的檔�
 | `--mask-hold N` | 5 | 某幀沒偵測到手時沿用前後 N 幀內的偵測 |
 | `--min-inliers N` | 30 | 位姿品質門檻:第二輪 inliers 少於 N (或比對失敗) 的幀不可靠 |
 | `--max-gap S` | 0.5 | 不可靠幀的缺口 ≤ S 秒時內插補上,更長 = 沒有位姿 |
-| `--no-imu` | 關 | 有 imu.csv 也不用 IMU (純 RGB-D) |
+| `--no-imu` | 關 | 追蹤使用純 RGB-D，合併時仍以 IMU 對齊重力 |
 | `--imu-min-coverage F` | 0.9 | RGB-D-Inertial 有位姿的幀比例 < F 時自動改跑純 RGB-D |
 | `--features N` | 1500 | 每幀 ORB 特徵數 |
 | `--fast-th INI MIN` | 20 7 | FAST 角點門檻;畫面低對比時調低,例如 `12 5` |
@@ -481,12 +461,12 @@ T     = f["slam/T_world_cam"][:]                   # (N,4,4) 相機座標 -> SLA
 ok    = f["slam/valid"][:]                         # (N,)
 J_s   = f["hands/right/joints_slam_smooth"][:]     # (N,21,3) 手部在 SLAM 世界座標
 up    = f["slam/up_cam"][:]                        # (N,3) SLAM 的「上」方向 (可與 /gravity/up_cam 比對)
-mode  = f["slam"].attrs["mode"]                    # "rgbd" (RGB-D VO)
+mode  = f["slam"].attrs["mode"]                    # "rgbd" (RGB-D 或 RGB-D-Inertial)
 ```
 
 - 關節順序為 MANO/OpenPose 21 點 (0 = wrist),拓樸見 `egocap/constants.py`。
 - `*_smooth` 為平滑後結果;不含 `_smooth` 的是逐幀原始結果 (看 `valid`)。
-- `/depth` (N,H,W) uint16 [mm] 為 D435F 硬體深度 (對齊彩色),0 = 無深度。
+- `/depth` (N,H,W) uint16 [mm] 為 D435IF 硬體深度 (對齊彩色),0 = 無深度。
 
 **雙手資料**:`hands/left`、`hands/right` 兩組欄位格式相同、各自獨立平滑,左右手由手部模型判定 (ViDiHand2 每幀固定輸出左右各一;WiLoR 每側取 YOLO 分數最高的一隻)。
 兩手同時有效的幀 = `hands/left/smooth_valid & hands/right/smooth_valid`:
@@ -502,7 +482,7 @@ J_lr = np.stack([f["hands/left/joints_cam_smooth"][:], f["hands/right/joints_cam
 
 ## 2.6 座標系與演算法
 
-**座標系** (單位 m,原點皆為 D435F 的彩色鏡頭,內參為 `/K`;原廠內參無畸變,影像不重新取樣):
+**座標系** (單位 m,原點皆為 D435IF 的彩色鏡頭,內參為 `/K`;原廠內參無畸變,影像不重新取樣):
 - **相機座標** (`*_cam`):OpenCV (x 右、y 下、z 前)。
 - **水平座標** (`*_world`):y 沿重力朝下,z 為光軸投影到水平面的方向 (yaw 跟著頭轉),x 右。
   `p_world = R_world_cam @ p_cam`;關節離桌面高度 = `table_height - y`。
@@ -534,11 +514,11 @@ J_lr = np.stack([f["hands/left/joints_cam_smooth"][:], f["hands/right/joints_cam
 所以**有 SLAM 位姿時改在 SLAM 世界座標濾波** (扣掉頭部運動;量測雜訊的各向異性隨每幀相機姿態轉過去),濾完再轉回相機座標;
 SLAM 沒有位姿的幀退回相機座標濾波的結果。`hands/*/smooth_in_world` 標示每幀用的是哪一種,`hands.attrs["smooth_frame"]` = world / cam。
 
-**相機角度 / 重力** (`egocap/gravity.py`):
-- **02**:每幀 RANSAC 在深度點雲中找接近水平的最大平面 (排除螢幕等垂直面),法向量即「上」方向。
-  逐幀雜訊大,**預設固定為整段中位數**;頭部明顯點頭時改用 `--camera-angle dynamic` (逐幀 + 滑動中位數平滑)。yaw 無法估計。
-- **04**:以 SLAM 位姿改寫成逐幀角度 (頭部水平約束 / 世界座標中一致的桌面平面,見 2.1)。
-- `/gravity/up_cam_raw` 一律保留逐幀估計值 (Rerun 角度曲線上的灰點)。
+**相機角度 / 重力**（`egocap/imu.py`、`egocap/gravity.py`）
+
+- 02 用加速度計量到的比力當作「上」方向基準，以陀螺儀追蹤方向變化，用互補濾波更新。重力可估計俯仰與滾轉。
+- 04 用對齊重力的 SLAM 位姿更新相機角度。新錄影缺少可同步的 IMU 方向時會回報錯誤。
+- `/gravity/up_cam_imu` 保存同步至逐幀相機座標的 IMU 上方向，無同步樣本的幀為 NaN。02 的逐幀姿態會在缺樣本處沿用最近的 IMU 方向。
 
 **上半身骨架** (`egocap/body.py`):頭戴相機拍不到軀幹,所以是**推算值**。頭 = 相機;頸、肩、骨盆在水平座標中以固定人體尺寸往下推
 (假設軀幹直立且朝向與頭相同);手肘由肩膀與手腕做兩段 IK,偏向下方略外側。
@@ -550,9 +530,10 @@ SLAM 沒有位姿的幀退回相機座標濾波的結果。`hands/*/smooth_in_wo
 | `找不到 RealSense 裝置` / 啟動失敗 | `lsusb \| grep 8086` 確認有接上;換 USB 3 埠/線;關掉 realsense-viewer 等佔用裝置的程式 |
 | 印 `RealSense 接在 USB 2.x` | 頻寬不足,高解析度模式不能用、容易掉幀;改接 USB 3 (藍色) 埠並用 USB 3 線 |
 | RealSense 錄影 FPS < 27 / `rs_frame` 不連續 | USB 2 頻寬或磁碟太慢;改接 USB 3、關掉其他 USB 相機 |
-| 手部沒有深度 (`source = 2` 很多) | 手離鏡頭 < 0.2 m、反光/黑色手套 (D435F 量不到),手保持 0.25 m 以上 |
+| 手部沒有深度 (`source = 2` 很多) | 手離鏡頭 < 0.2 m、反光/黑色手套 (深度感測器量不到),手保持 0.25 m 以上 |
 | 01 印 `[warn] 深度沒有更新` | 深度 stream 沒有送新幀 (pipeline 重複給舊深度;目前在樹莓派上發生):改接 USB 3、檢查供電 |
-| 04 印「桌面與水平約束差 ... 太大, 只用水平約束」 | 桌面抓到別的平面或頭有歪;結果沒有桌面高度,錄影時畫面多帶一點桌面 |
+| D435IF 錄影缺少可用或可同步的 IMU 樣本 | 檢查 `imu.csv`、`meta.json` 中的外參及錄影時的時間戳警告 |
+| SLAM 有對齊重力但缺少桌高 | 深度影像中找不到一致的桌面。需要離桌高度時讓桌面入鏡 |
 | 04 報「... 是舊版 (mode rgbd_inertial ...)」 | 以前 VIO 的 slam.h5,重跑 `04_slam.py <session>` |
 | SLAM 只有部分幀有位姿 | 中途追蹤失敗開了新 map,只保留最大的;避免低紋理畫面與過快動作,或調低 `--fast-th` |
 | 03 沒有 SLAM 視窗 | results.h5 沒有 `/slam`:跑 `04_slam.py`,或 02 `--redo` 後補 `04_slam.py <session> --merge-only` |

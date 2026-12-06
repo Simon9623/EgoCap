@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Step 3: results.h5 -> Rerun 可視化 (相機座標資料, 顯示於水平的世界座標)。
 
-世界座標水平 (y = 重力方向);相機姿態預設由深度圖中的桌面平面逐幀估計 (pitch/roll,
-egocap/gravity.py;優先使用 results.h5 的 /gravity,其固定/逐幀由 02_process.py --camera-angle 決定;
-有 /slam 時 04_slam.py 會改寫為 SLAM 位姿推出的逐幀角度, 頭轉時點雲仍貼齊桌面格線),
+世界座標水平 (y = 重力方向)。預設讀 results.h5 的 /gravity (D435IF 由 IMU 估計 pitch/roll)，
+有 /slam 時則使用 04_slam.py 對齊後的逐幀角度。舊結果缺少 /gravity 時以深度桌面估算。
 --pitch-deg 則只在顯示時改為固定往下傾的角度 (身體骨架不會重算,建議改用 02 的 --camera-angle)。
 版面: 上方 3D 視窗 (左: 深度點雲, 中: 手部 + 上半身骨架, 右: ORB-SLAM3 軌跡 + 手部,
       只有 results.h5 有 /slam (04_slam.py) 時才出現),
@@ -537,7 +536,8 @@ def visualize(proc: Path, args):
         slam = {"T": f["slam/T_world_cam"][:], "valid": f["slam/valid"][:], "up": f["slam/up_cam"][:]}
         sa = f["slam"].attrs
         slam["table_z"] = float(sa["table_z"]) if "table_z" in sa else None  # 桌面高度 (SLAM 世界 z)
-        note = f"  [RGB-D VO, 重力: {sa.get('up_source', '?')}]"
+        tracking = "RGB-D-Inertial" if sa.get("imu") else "RGB-D"
+        note = f"  [{tracking}, 重力: {sa.get('up_source', '?')}]"
         print(f"ORB-SLAM3: 有位姿 {slam['valid'].sum()}/{len(frame_idx)} 幀" + note)
 
     usb_dir = video.parent

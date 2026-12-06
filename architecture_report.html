@@ -5,257 +5,281 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EgoCap_V3 專案架構與流程報告</title>
 <style>
-  :root{--bg:#f6f7f9;--card:#fff;--ink:#1f2933;--mute:#617080;--line:#dde2e8;
-        --blue:#2563eb;--green:#16a34a;--orange:#d97706;--purple:#7c3aed;--red:#dc2626;--teal:#0d9488}
-  @media (prefers-color-scheme:dark){
-    :root{--bg:#12161c;--card:#1b212a;--ink:#e6eaf0;--mute:#93a0b0;--line:#2c3541}}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-       font:15px/1.7 -apple-system,"Noto Sans TC","Microsoft JhengHei",sans-serif}
-  header{padding:40px 24px 28px;background:linear-gradient(135deg,#1e3a8a,#0d9488);color:#fff}
-  header h1{margin:0 0 6px;font-size:28px}
-  header p{margin:0;opacity:.9;max-width:900px}
-  nav{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);
-      padding:8px 24px;display:flex;gap:16px;flex-wrap:wrap;font-size:14px}
-  nav a{color:var(--blue);text-decoration:none}
-  main{max-width:1080px;margin:0 auto;padding:24px}
-  section{margin-bottom:36px}
-  h2{font-size:22px;border-left:5px solid var(--blue);padding-left:12px;margin:0 0 14px}
-  h3{font-size:17px;margin:20px 0 8px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:14px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
-  table{width:100%;border-collapse:collapse;font-size:14px;background:var(--card)}
-  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
-  th{background:rgba(37,99,235,.09)}
-  code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
-  code{background:rgba(127,127,127,.15);padding:1px 5px;border-radius:4px}
-  pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto}
-  .tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;color:#fff;margin-right:4px}
-  .t-blue{background:var(--blue)}.t-green{background:var(--green)}.t-orange{background:var(--orange)}
-  .t-purple{background:var(--purple)}.t-teal{background:var(--teal)}.t-red{background:var(--red)}
-  .note{border-left:4px solid var(--orange);background:rgba(217,119,6,.1);padding:10px 14px;border-radius:6px;margin:10px 0}
-  svg{width:100%;height:auto;display:block}
-  svg text{font-family:inherit;fill:#1f2933}
-  footer{text-align:center;color:var(--mute);font-size:13px;padding:24px}
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --card: #fff; --ink: #1f2933; --muted: #526171; --line: #d7dee6;
+    --blue: #1d4ed8; --green: #15803d; --orange: #a04c05; --teal: #0f766e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161c; --card: #1b212a; --ink: #e6eaf0; --muted: #aab7c5; --line: #3b4756;
+      --blue: #93b4ff; --green: #86d9a1; --orange: #ffc17d; --teal: #67e0d0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.7 -apple-system, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  header { padding: 36px 24px 28px; background: linear-gradient(135deg, #1e3a8a, #115e59); color: #fff; }
+  header h1 { margin: 0 0 6px; font-size: clamp(24px, 4vw, 32px); }
+  header p { margin: 0; max-width: 900px; }
+  nav { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line);
+        padding: 9px 24px; display: flex; gap: 6px 16px; flex-wrap: wrap; font-size: 14px; }
+  a { color: var(--blue); }
+  nav a { text-decoration: none; }
+  nav a:hover, nav a:focus-visible { text-decoration: underline; }
+  main { max-width: 1120px; margin: 0 auto; padding: 24px; }
+  section { margin-bottom: 36px; scroll-margin-top: 72px; }
+  h2 { font-size: 22px; border-left: 5px solid var(--blue); padding-left: 12px; margin: 0 0 14px; }
+  h3 { font-size: 17px; margin: 20px 0 8px; }
+  p, ul, ol { margin: 8px 0 12px; }
+  li + li { margin-top: 5px; }
+  .card, .flow li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h3 { margin-top: 0; }
+  .card p:last-child { margin-bottom: 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 14px; }
+  .flow { --gap: 28px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap);
+          list-style: none; padding: 0; }
+  .flow li { position: relative; margin: 0; border-top: 4px solid var(--blue); }
+  .flow li:nth-child(2) { border-top-color: var(--green); }
+  .flow li:nth-child(3) { border-top-color: var(--orange); }
+  .flow li:nth-child(4) { border-top-color: var(--teal); }
+  .flow li + li::before { content: "→"; position: absolute; top: 50%; right: 100%; width: var(--gap);
+                          text-align: center; transform: translateY(-50%); color: var(--muted); }
+  .flow strong { display: block; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 11px; text-align: left; vertical-align: top; }
+  thead th { background: var(--bg); }
+  code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
+  code { background: rgba(127,127,127,.14); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow: auto; }
+  pre code { background: transparent; padding: 0; font-size: inherit; }
+  .note { border-left: 4px solid var(--orange); background: var(--card); padding: 10px 14px; margin: 14px 0; }
+  .refs { color: var(--muted); font-size: 13px; }
+  footer { text-align: center; color: var(--muted); font-size: 13px; padding: 0 24px 24px; }
+  @media (max-width: 720px) {
+    nav { position: static; }
+    main { padding: 20px 16px; }
+    section { scroll-margin-top: 12px; }
+    .flow { --gap: 23px; grid-template-columns: 1fr; }
+    .flow li + li::before { content: "↓"; top: auto; right: auto; left: 50%; bottom: 100%;
+                            height: var(--gap); transform: translateX(-50%); }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>EgoCap_V3 專案架構與流程報告</h1>
-  <p>頭戴 USB 相機 (+ 選配 IMU) → 雙手 21 關節 3D、相機姿態 (重力)、推算上半身骨架、相機 6DoF 軌跡 (ORB-SLAM3),並以 Rerun 可視化。全部為離線處理。</p>
+  <p>頭戴 RealSense D435IF 錄製 RGB-D 與 IMU，離線重建雙手 3D、推算上半身骨架、估計相機 6DoF 軌跡，並用 Rerun 檢視結果。</p>
 </header>
-<nav>
+<nav aria-label="報告目錄">
   <a href="#overview">總覽</a><a href="#pipeline">整體流程</a><a href="#modules">模組架構</a>
-  <a href="#calib">一次性標定</a><a href="#daily">日常流程</a><a href="#slam">VIO / VO</a>
-  <a href="#data">資料與座標系</a><a href="#rerun">部分重跑</a><a href="#issues">注意事項</a>
+  <a href="#calib">設備與建置</a><a href="#daily">錄影與處理</a><a href="#slam">SLAM</a>
+  <a href="#visualize">可視化</a><a href="#data">資料與座標系</a><a href="#rerun">部分重跑</a>
+  <a href="#experiments">實驗</a><a href="#issues">限制</a>
 </nav>
 <main>
-
 <section id="overview">
   <h2>1. 專案總覽</h2>
   <div class="grid">
-    <div class="card"><b>輸入</b><br>單目 USB 相機影片 (YUYV 640×480,上限約 22.6 fps);選配 MPU6050 + ESP32 IMU (200 Hz,與相機剛性固定)。</div>
-    <div class="card"><b>輸出</b><br><code>results.h5</code>:手部 3D、重力/相機角度、上半身、SLAM 位姿;<code>viz.rrd</code>:Rerun 可視化檔。</div>
-    <div class="card"><b>核心技術</b><br>Apple Depth Pro (metric 深度)、WiLoR (MANO 手部)、KF/RTS 平滑 + 骨長鎖定、互補濾波、ORB-SLAM3。</div>
+    <article class="card">
+      <h3>輸入</h3>
+      <p>RealSense D435IF 的彩色影片、硬體深度與 IMU。彩色與深度預設皆為 640 × 480、要求 30 fps。最多可加錄兩台 USB 腕部相機。</p>
+    </article>
+    <article class="card">
+      <h3>離線處理</h3>
+      <p>ViDiHand2 重建雙手各 21 個關節，以 RGB-D 校正公尺尺度。IMU 提供逐幀俯仰與滾轉，深度平面提供桌高，上半身由相機與手腕推算。選用的 ORB-SLAM3 補上相機平移與旋轉。</p>
+    </article>
+    <article class="card">
+      <h3>輸出</h3>
+      <p><code>results.h5</code> 保存逐幀資料。SLAM 另存 <code>slam/slam.h5</code>，並將軌跡合併至 <code>results.h5</code>。<code>viz.rrd</code> 保存 Rerun 錄製檔。</p>
+    </article>
   </div>
-  <h3>主要成果</h3>
-  <table>
-    <tr><th>成果</th><th>方法</th></tr>
-    <tr><td>雙手 21 關節 3D (metric)</td><td>Depth Pro 深度 + WiLoR 手形,以 wrist 深度中位數 (MAD 去離群) 對齊,2D 反投影修正 x/y</td></tr>
-    <tr><td>相機 pitch / roll</td><td>必須以 IMU 為基準 (互補濾波逐幀;無 IMU 報錯);<code>--gravity-source table/auto</code> 可改用 Depth Pro 桌面平面</td></tr>
-    <tr><td>上半身骨架</td><td>頭 = 相機,以固定人體尺寸推算頸/肩/骨盆,手肘用兩段 IK</td></tr>
-    <tr><td>相機 6DoF 軌跡 (選用)</td><td>ORB-SLAM3 預設 VO (事後定尺度與重力),可選 VIO (--mode imu)</td></tr>
-  </table>
+  <p class="refs">專案文件 · <a href="README.md">README.md</a></p>
 </section>
 
 <section id="pipeline">
   <h2>2. 整體流程</h2>
-  <div class="card">
-  <svg viewBox="0 0 1040 520" role="img" aria-label="整體流程圖">
-    <defs><marker id="ar" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
-      <path d="M0,0 L10,4 L0,8 z" fill="#617080"/></marker></defs>
-    <!-- one-time -->
-    <rect x="10" y="10" width="1020" height="150" rx="10" fill="rgba(124,58,237,.08)" stroke="#7c3aed" stroke-dasharray="6 4"/>
-    <text x="24" y="34" font-size="15" font-weight="700">一次性設定 (換相機 / 鏡頭 / IMU 安裝才需重做)</text>
-    <g font-size="13">
-      <rect x="24" y="48" width="190" height="96" rx="8" fill="#ede9fe" stroke="#7c3aed"/>
-      <text x="36" y="72" font-weight="700">00_calibrate.py</text><text x="36" y="92">棋盤格 → 相機內參</text><text x="36" y="112">camera_calibration.json</text><text x="36" y="130" fill="#7c3aed">(fisheye / KB8)</text>
-      <rect x="234" y="48" width="190" height="96" rx="8" fill="#ede9fe" stroke="#7c3aed"/>
-      <text x="246" y="72" font-weight="700">firmware + imu_calibrate</text><text x="246" y="92">ESP32 + MPU6050 200Hz</text><text x="246" y="112">6 面靜置 → imu_intrinsics</text>
-      <rect x="444" y="48" width="190" height="96" rx="8" fill="#ede9fe" stroke="#7c3aed"/>
-      <text x="456" y="72" font-weight="700">kalibr_export / import</text><text x="456" y="92">AprilGrid + Kalibr(Docker)</text><text x="456" y="112">→ imu_camera.json</text><text x="456" y="130" fill="#dc2626">平移需手動覆寫實測值</text>
-      <rect x="654" y="48" width="190" height="96" rx="8" fill="#ede9fe" stroke="#7c3aed"/>
-      <text x="666" y="72" font-weight="700">slam/build_all.sh</text><text x="666" y="92">套 patch 編譯 ORB-SLAM3</text><text x="666" y="112">mono_inertial_egocap</text>
-    </g>
-    <path d="M214,96 H234 M424,96 H444 M634,96 H654" stroke="#617080" stroke-width="2" marker-end="url(#ar)"/>
-    <!-- daily -->
-    <text x="24" y="196" font-size="15" font-weight="700">每次錄影</text>
-    <g font-size="13">
-      <rect x="24" y="210" width="220" height="110" rx="8" fill="#dbeafe" stroke="#2563eb"/>
-      <text x="36" y="234" font-weight="700">01_record.py</text><text x="36" y="254">相機 + (IMU) 錄影</text><text x="36" y="274">data/raw/&lt;ts&gt;/</text><text x="36" y="294" font-size="12">video.mp4 timestamps.csv</text><text x="36" y="310" font-size="12">calib.json meta.json imu.csv</text>
-      <rect x="300" y="210" width="220" height="110" rx="8" fill="#dcfce7" stroke="#16a34a"/>
-      <text x="312" y="234" font-weight="700">02_process.py</text><text x="312" y="254">去畸變→Depth Pro→WiLoR</text><text x="312" y="274">→對齊→平滑→重力→身體</text><text x="312" y="298" fill="#16a34a">results.h5</text>
-      <rect x="576" y="210" width="220" height="110" rx="8" fill="#ffedd5" stroke="#d97706"/>
-      <text x="588" y="234" font-weight="700">04_slam.py (選用)</text><text x="588" y="254">預設 VO;可選 VIO (--mode imu)</text><text x="588" y="274">即時時間戳餵幀</text><text x="588" y="298" fill="#d97706">slam/ + results.h5 /slam</text>
-      <rect x="820" y="210" width="200" height="110" rx="8" fill="#ccfbf1" stroke="#0d9488"/>
-      <text x="832" y="234" font-weight="700">03_visualize.py</text><text x="832" y="254">Rerun 3D / RGB / 深度</text><text x="832" y="274">/ 角度曲線</text><text x="832" y="298" fill="#0d9488">viz.rrd</text>
-    </g>
-    <path d="M244,265 H300 M520,265 H576 M796,265 H820" stroke="#617080" stroke-width="2" marker-end="url(#ar)"/>
-    <path d="M410,320 V350 H930 V322" fill="none" stroke="#617080" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#ar)"/>
-    <text x="560" y="344" font-size="12">02 結果直接給 03 (SLAM 可省略)</text>
-    <!-- deps -->
-    <g font-size="13">
-      <rect x="24" y="390" width="1000" height="110" rx="10" fill="rgba(127,127,127,.08)" stroke="#94a3b8"/>
-      <text x="40" y="414" font-weight="700">相依關係</text>
-      <text x="40" y="440">• 建議順序 01 → 02 → 04 → 03;02 與 04 彼此獨立,但 04 的 VO 備案需 02 的 results.h5 來定尺度。</text>
-      <text x="40" y="462">• VIO (--mode imu) 需要:相機內參 (fisheye) + imu_intrinsics + imu_camera + 編譯好的 SLAM 執行檔。</text>
-      <text x="40" y="484">• 只做手部時,只需 00_calibrate.py 的相機內參。腳本未指定 session 時皆處理最新一次錄影。</text>
-    </g>
-  </svg>
-  </div>
+  <ol class="flow" aria-label="建議執行順序">
+    <li><strong>01 錄影</strong><code>01_record.py</code><br>寫入原始 session。</li>
+    <li><strong>02 手部與骨架</strong><code>02_process.py</code><br>用彩色與深度產生 <code>results.h5</code>。</li>
+    <li><strong>04 相機軌跡（選用）</strong><code>04_slam.py</code><br>讀取原始 RGB-D 與 IMU，將軌跡對齊重力後合併。</li>
+    <li><strong>03 可視化</strong><code>03_visualize.py</code><br>重讀彩色影片與 <code>results.h5</code>，輸出 <code>viz.rrd</code>。</li>
+  </ol>
+  <p>只需檢視手部與上半身時，可在 02 後直接執行 03。04 可以先獨立估計軌跡，但當時缺少 02 的手部遮罩與桌面資料。02 完成後，<code>--merge-only</code> 可補做重力對齊與合併。要讓手部遮罩參與特徵提取，需重跑 04 的追蹤。</p>
+  <p class="refs">流程與前置條件 · <a href="README.md">README.md §§1.1、2.1</a> · <a href="04_slam.py">04_slam.py</a></p>
 </section>
 
 <section id="modules">
-  <h2>3. 專案目錄與模組架構</h2>
-  <table>
-    <tr><th>路徑</th><th>角色</th><th>說明</th></tr>
-    <tr><td><code>00_calibrate.py</code> ~ <code>04_slam.py</code></td><td><span class="tag t-blue">主流程</span></td><td>以編號對應操作順序 (標定、錄影、處理、可視化、SLAM)</td></tr>
-    <tr><td><code>egocap/</code></td><td><span class="tag t-green">共用函式庫</span></td><td><code>calib</code> 內參/去畸變、<code>depth</code> Depth Pro 封裝、<code>hands</code> WiLoR + metric 對齊 (<code>align_hand</code>)、<code>smoothing</code> KF/RTS + 骨長鎖定、<code>gravity</code> 桌面 RANSAC 重力、<code>imu</code> IMU 載入/校正/互補濾波 (<code>gravity_up</code>)、<code>body</code> 上半身推算、<code>constants</code> 手部骨架拓樸</td></tr>
-    <tr><td><code>tools/</code></td><td><span class="tag t-purple">標定工具</span></td><td><code>imu_calibrate.py</code>、<code>kalibr_export.py</code>、<code>kalibr_import.py</code></td></tr>
-    <tr><td><code>firmware/esp32_mpu6050/</code></td><td><span class="tag t-orange">韌體</span></td><td>ESP32 讀 MPU6050,以 USB 序列埠輸出 200 Hz</td></tr>
-    <tr><td><code>slam/</code></td><td><span class="tag t-orange">SLAM 包裝</span></td><td><code>mono_inertial_egocap.cc</code>、<code>orbslam3_egocap.patch</code> (C++14 + <code>SaveTrajectoryEgoCap</code>)、<code>build_all.sh</code>、<code>deps/</code> (Pangolin)</td></tr>
-    <tr><td><code>ORB_SLAM3/</code>、<code>ml-depth-pro/</code>、<code>WiLoR/</code></td><td><span class="tag t-red">第三方</span></td><td>ORB-SLAM3 原始碼、Apple Depth Pro、WiLoR 手部模型 (含 MANO 與預訓練權重)</td></tr>
-    <tr><td><code>config/</code></td><td><span class="tag t-teal">設定</span></td><td><code>camera_calibration.json</code>、<code>imu_intrinsics.json</code>、<code>imu_camera.json</code>、<code>aprilgrid/</code>、<code>calib_images_&lt;ts&gt;/</code></td></tr>
-    <tr><td><code>data/</code></td><td><span class="tag t-teal">資料</span></td><td><code>raw/</code>、<code>processed/</code>、<code>imu_calib/</code>、<code>kalibr/</code></td></tr>
-    <tr><td><code>test/</code></td><td>測試</td><td><code>test_camera.py</code> (列出相機模式)、<code>calibrate_fov.py</code>、棋盤格圖樣</td></tr>
-  </table>
-
-  <h3>02_process.py 處理管線</h3>
-  <div class="card">
-  <svg viewBox="0 0 1040 150" role="img" aria-label="處理管線">
-    <g font-size="13" text-anchor="middle">
-      <rect x="6" y="40" width="112" height="60" rx="8" fill="#dbeafe" stroke="#2563eb"/><text x="62" y="66">去畸變</text><text x="62" y="86" font-size="11">calib.json</text>
-      <rect x="140" y="40" width="112" height="60" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="196" y="66">Depth Pro</text><text x="196" y="86" font-size="11">metric 深度</text>
-      <rect x="274" y="40" width="112" height="60" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="330" y="66">WiLoR</text><text x="330" y="86" font-size="11">MANO 手形</text>
-      <rect x="408" y="40" width="112" height="60" rx="8" fill="#fef9c3" stroke="#ca8a04"/><text x="464" y="66">metric 對齊</text><text x="464" y="86" font-size="11">wrist 深度+重投影</text>
-      <rect x="542" y="40" width="112" height="60" rx="8" fill="#fef9c3" stroke="#ca8a04"/><text x="598" y="66">KF/RTS 平滑</text><text x="598" y="86" font-size="11">+ 骨長鎖定</text>
-      <rect x="676" y="40" width="112" height="60" rx="8" fill="#ffedd5" stroke="#d97706"/><text x="732" y="66">重力估計</text><text x="732" y="86" font-size="11">IMU / 桌面平面</text>
-      <rect x="810" y="40" width="112" height="60" rx="8" fill="#ccfbf1" stroke="#0d9488"/><text x="866" y="66">上半身骨架</text><text x="866" y="86" font-size="11">IK 推算</text>
-      <rect x="944" y="40" width="90" height="60" rx="8" fill="#e5e7eb" stroke="#6b7280"/><text x="989" y="75">results.h5</text>
-    </g>
-    <path d="M118,70 H140 M252,70 H274 M386,70 H408 M520,70 H542 M654,70 H676 M788,70 H810 M922,70 H944" stroke="#617080" stroke-width="2" fill="none" marker-end="url(#ar)"/>
-  </svg>
-  <p style="margin:6px 0 0;color:var(--mute)">耗時約錄影長度的 3.5 倍;同一 session 以 <code>.lock</code> 避免重複執行。</p>
+  <h2>3. 目錄與模組</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">路徑</th><th scope="col">職責</th></tr></thead>
+      <tbody>
+        <tr><td><a href="egocap/__init__.py"><code>egocap/__init__.py</code></a></td><td>定義 raw／processed 根目錄，供 02、03、04 共用 session 搜尋、選擇與批次錯誤處理。</td></tr>
+        <tr><td><a href="egocap/realsense.py"><code>realsense.py</code></a>、<a href="egocap/usbcam.py"><code>usbcam.py</code></a>、<a href="egocap/calib.py"><code>calib.py</code></a></td><td>裝置與時間戳、深度 HDF5 讀寫與彩色對齊、USB 腕部相機、內參與影像座標轉換。</td></tr>
+        <tr><td><a href="egocap/hands.py"><code>hands.py</code></a>、<a href="egocap/smoothing.py"><code>smoothing.py</code></a>、<a href="egocap/constants.py"><code>constants.py</code></a></td><td>手部模型介面、尺度與重投影、關節拓樸、時序濾波及骨長約束。</td></tr>
+        <tr><td><a href="egocap/imu.py"><code>imu.py</code></a>、<a href="egocap/gravity.py"><code>gravity.py</code></a>、<a href="egocap/body.py"><code>body.py</code></a>、<a href="egocap/poses.py"><code>poses.py</code></a></td><td>IMU 時間對齊與重力估計、桌面擬合、上半身逆向運動學（IK）、手部與頭部位姿寫入。</td></tr>
+        <tr><td><a href="egocap/handmask.py"><code>handmask.py</code></a>、<a href="slam/egocap_slam.cc"><code>slam/egocap_slam.cc</code></a>、<a href="slam/build_all.sh"><code>slam/build_all.sh</code></a></td><td>手／前臂遮罩、ORB-SLAM3 的 C++ 執行入口與第二輪最佳化，以及相依項與補丁建置。</td></tr>
+        <tr><td><a href="ViDiHand/README.md"><code>ViDiHand/</code></a>、<a href="WiLoR/README.md"><code>WiLoR/</code></a>、<a href="ORB_SLAM3/README.md"><code>ORB_SLAM3/</code></a></td><td>本地第三方模型與 SLAM 原始碼。ViDiHand2 為 02 預設，WiLoR 可用參數切換。</td></tr>
+        <tr><td><a href="egocap/so101.py"><code>egocap/so101.py</code></a>、<a href="03_visualize.py"><code>03_visualize.py</code></a></td><td>SO-101 運動學與 Rerun 檢視，將手部位姿轉成虛擬手臂動作。</td></tr>
+        <tr><td><a href="tools/pi_server.py"><code>tools/pi_server.py</code></a>、<a href="tools/pull_pi.py"><code>tools/pull_pi.py</code></a>、<a href="tools/setup_hotspot.sh"><code>tools/setup_hotspot.sh</code></a></td><td>樹莓派錄影網頁、以 rsync 拉回 session，以及錄影設備的熱點設定。</td></tr>
+      </tbody>
+    </table>
   </div>
 </section>
 
 <section id="calib">
-  <h2>4. 一次性標定與設定</h2>
-  <table>
-    <tr><th>步驟</th><th>何時重做</th><th>產出</th></tr>
-    <tr><td>4.1 相機內參 (<code>00_calibrate.py</code>)</td><td>換相機 / 解析度 / 調焦 / 拆裝鏡頭</td><td><code>config/camera_calibration.json</code></td></tr>
-    <tr><td>4.2 IMU 硬體與韌體</td><td>第一次</td><td>ESP32 + MPU6050 (SDA→21, SCL→22, INT→19)</td></tr>
-    <tr><td>4.3 IMU 感測器校正 (<code>imu_calibrate.py</code>)</td><td>換晶片、偶爾重做 (零點隨溫度飄)</td><td><code>config/imu_intrinsics.json</code></td></tr>
-    <tr><td>4.4 相機-IMU 外參 (Kalibr)</td><td>4.1 重做後、安裝位置改變</td><td><code>config/imu_camera.json</code> (<code>T_cam_imu</code>、<code>timeshift</code>、雜訊)</td></tr>
-  </table>
-  <div class="note"><b>重點:</b>做 Kalibr / SLAM 必須使用 <b>fisheye</b> 模型 (對應 ORB-SLAM3 KannalaBrandt8,Kalibr 不支援 rational 8 參數)。標定板為 AprilGrid 6×8,實測 tag 邊長 <b>21.1 mm</b> (非設計值 22 mm)。<code>imu.csv</code> 存原始值,讀取時才套用校正,因此重新校正後舊 session 亦適用。</div>
-  <div class="note"><b>Lever arm:</b>Kalibr 的平移與實測差 3~6 cm,目前採實測 <code>[0.032, −0.065, −0.050]</code> m,保留 Kalibr 的旋轉與 timeshift (−19.5 ms)。<code>kalibr_import.py</code> 會整份覆寫,重跑後需手動改回。</div>
+  <h2>4. 設備、標定與建置</h2>
+  <ul>
+    <li>每次錄影把裝置原廠彩色內參及深度到彩色外參記錄到 session。標準 RealSense 流程使用 <code>calib.json</code> 與深度檔的標定屬性。<code>config/</code> 中的 USB 相機標定屬於舊流程。</li>
+    <li>錄影自動選擇通報為 D435IF 的裝置。若實體 D435IF 通報為 D435I，或同時接了多台 D435IF，使用 <code>--serial</code> 指定實體 D435IF 的序號。IMU 啟動失敗會停止錄影。</li>
+    <li>錄影端使用 <code>pyrealsense2</code> 與 OpenCV。處理端使用 NumPy、SciPy、h5py、OpenCV 與 PyTorch。預設 ViDiHand2 需要 CUDA 與模型權重，WiLoR 則使用自己的偵測器、模型權重及 MANO 資料。03 使用 <code>rerun-sdk</code>。</li>
+    <li><code>bash slam/build_all.sh</code> 建置 Pangolin、套用 ORB-SLAM3 的四組 EgoCap 補丁（輸出、逐幀精修、遮罩、IMU），最後產生 <code>slam/build/egocap_slam</code>。Linux 套件與裝置權限設定見 README。</li>
+  </ul>
+  <p class="refs">安裝與建置 · <a href="README.md">README.md §§1.2–1.3</a> · <a href="egocap/realsense.py">egocap/realsense.py</a> · <a href="slam/build_all.sh">slam/build_all.sh</a></p>
 </section>
 
 <section id="daily">
-  <h2>5. 日常操作流程</h2>
-<pre>python3 01_record.py --imu-port /dev/ttyUSB0      # 錄影 ([v] 開始/停止, [q] 離開)
-python3 02_process.py 2>&1 | tee process.log       # 手部 / 重力 / 上半身
-python3 04_slam.py                                 # (選用) 相機軌跡
-python3 03_visualize.py --spawn                    # 開 Rerun</pre>
-  <div class="grid">
-    <div class="card"><span class="tag t-blue">01 錄影</span><br>固定曝光 (<code>--exposure</code>);存 <code>timestamps.csv</code> 真實每幀時間;有 IMU 則多 <code>imu.csv</code>。跑 SLAM 時開頭需 5~10 s 明顯平移。</div>
-    <div class="card"><span class="tag t-green">02 處理</span><br><code>--gravity-source auto</code>:有 IMU 用 IMU,否則桌面平面。支援 <code>--max-frames</code> 試跑、<code>--redo</code> 覆蓋。</div>
-    <div class="card"><span class="tag t-orange">04 SLAM</span><br>依時間戳即時餵幀 (處理時間 = 影片長度)。追蹤中斷會開新 map,僅保留最大 map。</div>
-    <div class="card"><span class="tag t-teal">03 可視化</span><br>3D 點雲 / 手+骨架 / SLAM 軌跡;下方 RGB+2D 關鍵點、深度圖、角度曲線。時間軸 <code>time</code> 與 <code>video_frame</code>。</div>
+  <h2>5. 錄影與處理</h2>
+  <pre><code>python3 01_record.py
+python3 02_process.py
+python3 04_slam.py
+python3 03_visualize.py --spawn</code></pre>
+  <p>02、04 預設選最新的 raw session，03 預設選最新已有 <code>results.h5</code> 的 processed session。可明確指定單一 session 或任務資料夾，也支援 <code>--task</code>、<code>--all</code>、<code>--list</code>。輸出保留 <code>data/raw/[任務/]&lt;session&gt;</code> 的相對路徑。</p>
+
+  <h3>01 錄影與時間基準</h3>
+  <p>按 <kbd>v</kbd> 開始或停止，按 <kbd>q</kbd> 或 <kbd>Esc</kbd> 離開。<code>--headless</code> 啟動即錄影，也可由樹莓派網頁控制。每次錄影產生 <code>video.mp4</code>、<code>depth.h5</code>、<code>timestamps.csv</code>、<code>imu.csv</code>、<code>calib.json</code> 與 <code>meta.json</code>。</p>
+  <ul>
+    <li><code>timestamps.csv</code> 的 <code>t</code> 以 RealSense 第一張彩色影格為 0，使用轉到主機單調時鐘的硬體時間。<code>rs_frame</code> 不連續可辨認掉幀，<code>rs_depth_frame</code> 重複表示深度未更新。MP4 的平均 FPS 供一般播放器使用，逐幀對齊採 CSV。</li>
+    <li>錄影保留原始深度以減少錄影端的負擔。02 或 04 第一次讀取時，以 <code>DepthAligner</code> 對齊至彩色並快取 <code>depth_color.h5</code>。早期已對齊的 RealSense 錄影直接讀 <code>depth.h5</code>。</li>
+    <li><code>imu.csv</code> 保存陀螺儀與加速度計樣本，與彩色影格共用時間基準。<code>meta.json</code> 保存原廠 <code>T_imu_color</code> 與取樣資訊。選用的兩台 USB 腕部相機各有自己的影片、時間戳 CSV 與幀率。</li>
+  </ul>
+
+  <h3>02 手部、重力與骨架</h3>
+  <ol>
+    <li>依內參與設定選取彩色影格與對齊深度，寫入 <code>frame_idx</code> 以保留原始影片幀號。<code>--stride</code> 可跳幀，<code>--max-frames</code> 可限制處理範圍。</li>
+    <li>預設 <code>--hand-model vidihand</code> 一次讀入選取的影片影格，透過 ViDiHand2 重建每側手的關節、存在信心與 MANO 參數。<code>--hand-model wilor</code> 逐幀偵測並回歸 MANO 手形，利用關節投影處的深度估計手腕距離，預設再依 2D 關鍵點反投影修正 x／y。</li>
+    <li>ViDiHand2 在關節投影處取深度，加上皮膚至關節中心的偏移，在對數空間用中位數絕對偏差（MAD）剔除離群量測。距離比例在各手的連續軌跡內用滑動中位數估計，預設視窗 1 秒。</li>
+    <li>每個關節用等速度 Kalman filter 與 RTS smoother 處理，再用整段中位數鎖定骨長。<code>--smooth-frame auto</code> 會使用可用的 SLAM 位姿消除頭部運動，缺少可用世界座標結果的幀採相機座標濾波結果。</li>
+    <li>融合陀螺儀與加速度計，將「上」方向同步至彩色影格並透過原廠外參轉到相機座標。<code>--camera-angle auto</code> 預設使用逐幀 IMU。RANSAC 依 IMU 方向尋找近水平的桌面平面以估計桌高。建立水平座標後，以相機為頭部推算頸肩骨盆，並用肩至腕的兩段 IK 推算手肘。</li>
+  </ol>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">ViDiHand2 的 <code>--scale-mode</code></th><th scope="col">校正方式</th></tr></thead>
+      <tbody>
+        <tr><td><code>hybrid</code>（預設）</td><td>用兩手共用的整段倍率固定手部大小，再沿每手的關節重心射線平移到深度估算的距離。</td></tr>
+        <tr><td><code>person</code></td><td>兩手共用整段深度比例中位數，以相機原點等比縮放，保留模型的 2D 投影。</td></tr>
+        <tr><td><code>distance</code></td><td>維持模型手形大小，沿關節重心射線平移。</td></tr>
+        <tr><td><code>uniform</code></td><td>依滑動比例以相機原點等比縮放，保留 2D 投影，手部大小可能隨時間變動。</td></tr>
+      </tbody>
+    </table>
   </div>
+  <p class="refs">擷取與手部管線 · <a href="01_record.py">01_record.py</a> · <a href="02_process.py">02_process.py</a> · <a href="egocap/hands.py">egocap/hands.py</a> · <a href="egocap/smoothing.py">egocap/smoothing.py</a></p>
 </section>
 
 <section id="slam">
-  <h2>6. SLAM:VO (預設) 與 VIO (可選)</h2>
-  <div class="card">
-  <svg viewBox="0 0 1040 250" role="img" aria-label="SLAM 決策流程">
-    <g font-size="13" text-anchor="middle">
-      <rect x="10" y="95" width="130" height="50" rx="8" fill="#e5e7eb" stroke="#6b7280"/><text x="75" y="125">04_slam.py --mode</text>
-      <rect x="200" y="20" width="250" height="70" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="325" y="46">VIO (Monocular-Inertial)</text><text x="325" y="66" font-size="11">原始灰階影格 + IMU + Kalibr timeshift</text>
-      <rect x="200" y="150" width="250" height="70" rx="8" fill="#ffedd5" stroke="#d97706"/><text x="325" y="176">VO (純視覺單目) × N 次</text><text x="325" y="196" font-size="11">挑逐幀抖動最小者</text>
-      <rect x="540" y="20" width="230" height="70" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="655" y="46">metric 尺度 + 重力對齊</text><text x="655" y="66" font-size="11">精度最佳</text>
-      <rect x="540" y="150" width="230" height="70" rx="8" fill="#ffedd5" stroke="#d97706"/><text x="655" y="170">事後對齊</text><text x="655" y="188" font-size="11">重力:IMU 平均比力</text><text x="655" y="206" font-size="11">尺度:Depth Pro</text>
-      <rect x="840" y="85" width="190" height="70" rx="8" fill="#ccfbf1" stroke="#0d9488"/><text x="935" y="115">results.h5 /slam</text><text x="935" y="135" font-size="11">T_world_cam、valid、attrs</text>
-    </g>
-    <path d="M140,110 L200,60 M140,130 L200,180 M450,55 H540 M450,185 H540 M770,55 L840,105 M770,185 L840,135" stroke="#617080" stroke-width="2" fill="none" marker-end="url(#ar)"/>
-    <path d="M325,90 V150" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ar)"/>
-    <text x="335" y="125" font-size="12" fill="#dc2626" style="fill:#dc2626">IMU 初始化失敗 → auto 退回</text>
-  </svg>
+  <h2>6. ORB-SLAM3 相機軌跡</h2>
+  <div class="grid">
+    <article class="card">
+      <h3>輸入與模式</h3>
+      <p>04 依彩色內參與影格時間產生 <code>settings.yaml</code>、<code>frames.csv</code>，把對齊深度經 stdin 送入 C++ 程式。RGB-D 直接提供公尺尺度。有相容 IMU 資料時先跑 RGB-D-Inertial，將加速度內插至陀螺儀時間，並使用原廠 IMU 外參。</p>
+    </article>
+    <article class="card">
+      <h3>遮罩與軌跡精修</h3>
+      <p>用 02 的 <code>hands/*/kp2d</code> 在原始影像建立手與前臂遮罩，兩輪皆排除遮罩內特徵。第一輪依錄影時間戳餵幀，等待閉環與後端最佳化。第二輪重新比對最終地圖，預設再以關鍵幀、抽樣的一般幀和地圖點做聯合全域 BA。</p>
+    </article>
+    <article class="card">
+      <h3>品質門檻</h3>
+      <p>有第二輪結果時，可靠位姿需要精修成功且內點數達 <code>--min-inliers</code>（預設 30）。前後皆有可靠位姿且時間差在 <code>--max-gap</code>（預設 0.5 秒）內時，插值旋轉與平移。其餘缺口維持無效。</p>
+    </article>
   </div>
-  <table>
-    <tr><th><code>--mode</code></th><th>行為</th></tr>
-    <tr><td><code>mono</code> (預設)</td><td>純視覺單目 SLAM (含 loop closing / 地圖合併 / BA,取最佳化後軌跡)</td></tr>
-    <tr><td><code>imu</code></td><td>只跑 VIO,失敗即報錯</td></tr>
-    <tr><td><code>auto</code></td><td>先 VIO;IMU 未初始化或無 IMU 時自動改 VO</td></tr>
-  </table>
-  <div class="note">IMU 初始化後 10 s 內相鄰 keyframe 平移總和 &lt; 2 cm 會判定 "Not enough motion" 並重置 → 只轉頭必定失敗。實際模式查 <code>results.h5 /slam</code> attrs (<code>mode</code>、<code>imu_initialized</code>、<code>metric_scale/scale_source/drift</code>)。例:session <code>20261016_165129</code> 有 IMU 但未初始化,實為 VO。</div>
+  <p>第一輪 RGB-D-Inertial 的位姿覆蓋率低於 <code>--imu-min-coverage</code>（預設 90%）時，04 會改用純 RGB-D 追蹤。<code>--no-imu</code> 也只切換追蹤模式。兩條路徑合併時都可用 IMU 對齊重力。<code>imu</code> 屬性標示追蹤器是否採用 IMU，<code>up_source=imu</code> 標示重力對齊採用 IMU。</p>
+  <h3>合併與重力對齊</h3>
+  <p>04 預設先剔除位姿跳點並做高斯平滑，再以每幀有效位姿將同時間的 IMU 上方向轉入 SLAM 世界。從跨幀一致的方向求得世界 z 軸，並用它約束深度平面的重新擬合。合併時以 <code>frame_idx</code> 和時間戳檢查影格對應，並補償 02 的影像旋轉。</p>
+  <p>04 依對齊後的有效位姿更新逐幀相機角度，以相機高度減桌面 z 值計算桌高，並將 02 的重力估計保存在 <code>/gravity/from_02</code>。無有效位姿的幀可使用同步 IMU 上方向，桌高沿用 02。有既存手部平滑且允許世界座標濾波時，04 沿用原參數更新平滑、手部位姿、離桌高度與骨架。</p>
+  <p class="refs">資料流、品質門檻與合併 · <a href="04_slam.py">04_slam.py</a> · <a href="slam/egocap_slam.cc">slam/egocap_slam.cc</a> · <a href="egocap/handmask.py">egocap/handmask.py</a> · <a href="egocap/imu.py">egocap/imu.py</a></p>
+</section>
+
+<section id="visualize">
+  <h2>7. Rerun 與 SO-101</h2>
+  <p>03 讀取 <code>results.h5</code> 與原始影片，顯示彩色點雲、雙手與推算骨架、RGB 上的 2D 關鍵點和深度。若有 <code>/slam</code>，另開軌跡與地圖點視窗。主相機可用 <code>time</code>（秒）或 <code>video_frame</code>（原始幀號）檢視，腕部影像只登錄在 <code>time</code>。</p>
+  <p>SO-101 預設對符合條件的平滑手部軌跡做 IK，將手部位姿與指尖距離映射為虛擬手臂關節與夾爪開合。底座預設朝向固定座標的正前方，有 SLAM 時固定於 SLAM 世界。提供 <code>--robot-extrinsics</code> 時則使用前鏡頭外參，底座隨相機移動。</p>
+  <p>此功能依賴專案外的 <code>../src/data_pipeline/egomimic/so101_new_calib.urdf</code>，目前工作區缺少這個檔案。提供 URDF 後若缺 STL 網格，仍可顯示骨架。只檢視擷取結果可用 <code>--no-robot</code> 跳過機械臂。</p>
+  <p class="refs">檢視層與運動學 · <a href="03_visualize.py">03_visualize.py</a> · <a href="egocap/so101.py">egocap/so101.py</a></p>
 </section>
 
 <section id="data">
-  <h2>7. 資料格式與座標系</h2>
-  <h3>results.h5 主要欄位</h3>
-  <table>
-    <tr><th>路徑</th><th>形狀</th><th>說明</th></tr>
-    <tr><td><code>timestamps</code>, <code>K</code></td><td>(N,), (3,3)</td><td>每幀時間 [s]、去畸變後內參</td></tr>
-    <tr><td><code>hands/{left,right}/joints_cam[_smooth]</code></td><td>(N,21,3)</td><td>相機座標手部關節 [m]</td></tr>
-    <tr><td><code>hands/*/joints_world_smooth</code></td><td>(N,21,3)</td><td>水平座標手部關節</td></tr>
-    <tr><td><code>hands/*/joints_slam_smooth</code></td><td>(N,21,3)</td><td>SLAM 世界座標 (有 /slam 時)</td></tr>
-    <tr><td><code>gravity/pitch_deg, table_height, up_cam*</code></td><td>(N,)/(N,3)</td><td>相機角度、離桌高度、重力方向</td></tr>
-    <tr><td><code>body/joints_world</code></td><td>(N,9,3)</td><td>head, neck, pelvis, 肩, 肘, 腕</td></tr>
-    <tr><td><code>slam/T_world_cam, valid, up_cam</code></td><td>(N,4,4)…</td><td>相機位姿 (z 朝上)</td></tr>
-    <tr><td><code>depth</code></td><td>(N,H,W) uint16</td><td>Depth Pro 深度 [mm]</td></tr>
-  </table>
-  <h3>三種座標系 (單位 m,原點為去畸變相機)</h3>
-  <div class="grid">
-    <div class="card"><span class="tag t-blue">相機 *_cam</span><br>OpenCV:x 右、y 下、z 前。</div>
-    <div class="card"><span class="tag t-green">水平 *_world</span><br>y 沿重力朝下,z 為光軸在水平面投影 (yaw 隨頭轉),x 右。離桌高度 = <code>table_height − y</code>。</div>
-    <div class="card"><span class="tag t-orange">SLAM *_slam</span><br>原點為 SLAM 初始化處,z 朝上,yaw 任意固定。<code>p = T_world_cam·[p_cam,1]</code>。</div>
+  <h2>8. 資料契約與座標系</h2>
+  <h3><code>results.h5</code> 逐幀欄位</h3>
+  <p>下表的 <code>N</code> 是 02 寫入的影格數，<code>*</code> 代表 <code>left</code> 或 <code>right</code>。逐幀資料按 <code>frame_idx</code> 的列順序對齊。依處理選項產生的群組與平滑欄位可能缺省。</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">路徑</th><th scope="col">形狀</th><th scope="col">定義</th></tr></thead>
+      <tbody>
+        <tr><td><code>/timestamps</code>、<code>/frame_idx</code>、<code>/K</code></td><td>(N,)、(N,)、(3, 3)</td><td>時間（秒）、原始影片幀號、處理後影像內參。</td></tr>
+        <tr><td><code>/depth</code></td><td>(N, H, W)</td><td>對齊處理後彩色影像的 RealSense 深度，uint16 毫米，0 表示無深度。</td></tr>
+        <tr><td><code>/hands/*/joints_cam[_smooth]</code><br><code>/hands/*/joints_world[_smooth]</code><br><code>/hands/*/joints_slam[_smooth]</code></td><td>(N, 21, 3)</td><td>相機、水平、SLAM 世界座標的手部關節（公尺）。關節 0 為手腕。</td></tr>
+        <tr><td><code>/hands/*/kp2d</code>、<code>/hands/*/valid</code>、<code>/hands/*/smooth_valid</code></td><td>(N, 21, 2)、(N,)、(N,)</td><td>影像像素與原始／平滑有效旗標。雙手同時有效須兩側旗標皆為真。</td></tr>
+        <tr><td><code>/hands/*/joints_cam_model</code>、<code>/hands/*/scale_raw</code>、<code>/hands/*/scale</code></td><td>(N, 21, 3)、(N,)、(N,)</td><td>ViDiHand2 原始關節、深度量測比例與實際採用的比例。<code>hybrid</code> 的手部大小倍率另記在 <code>hands.attrs["scale_params"]</code>。</td></tr>
+        <tr><td><code>/hands/*/pose_{world,slam}[_smooth]</code><br><code>/hands/*/gripper_width[_smooth]</code></td><td>(N, 4, 4)、(N,)</td><td><code>wrist_pinch</code> 手部位姿及拇指尖與食指尖距離（公尺），無效值為 NaN。</td></tr>
+        <tr><td><code>/gravity/R_world_cam</code><br><code>/gravity/up_cam</code><br><code>/gravity/{pitch_deg,roll_deg,table_height}</code></td><td>(N, 3, 3)、(N, 3)、(N,)</td><td>相機轉水平的旋轉、相機座標中的上方向、角度（度）與相機距桌面高度（公尺）。</td></tr>
+        <tr><td><code>/gravity/up_cam_imu</code></td><td>(N, 3)</td><td>同步至影格並轉入處理後相機座標的 IMU 上方向。缺樣本的幀為 NaN，02 的逐幀姿態會在這些影格沿用最近的 IMU 方向。</td></tr>
+        <tr><td><code>/hands/*/height_plane[_smooth]</code></td><td>(N, 21)</td><td>關節到相機座標桌面平面的有號距離 <code>n·p + d</code>。02 使用逐幀擬合平面，04 合併後在有效位姿幀使用 SLAM 世界的一致桌面。缺少平面時為 NaN。</td></tr>
+        <tr><td><code>/body/joints_{world,cam}</code><br><code>/head/T_{world,slam}</code></td><td>(N, 9, 3)、(N, 4, 4)</td><td>推算的上半身九關節、頭部（相機）位姿。<code>T_world</code> 只有旋轉。</td></tr>
+        <tr><td><code>/slam/T_world_cam</code>、<code>/slam/valid</code><br><code>/slam/up_cam</code>、<code>/slam/map_points</code></td><td>(N, 4, 4)、(N,)、(N, 3)、(M, 3)</td><td>處理後相機到 SLAM 世界的轉換、有效旗標、相機中的上方向與 M 個地圖點。</td></tr>
+      </tbody>
+    </table>
   </div>
-  <h3>重力估計策略</h3>
-  <table>
-    <tr><th>情境</th><th>方法</th><th>特性</th></tr>
-    <tr><td>有 IMU</td><td>互補濾波 (陀螺積分 + 加速度 1 s 時間常數,前後向平均) → <code>T_cam_imu</code></td><td>與 ORB-SLAM3 上方向差中位數 1.8° (p95 3.9°);逐幀</td></tr>
-    <tr><td>無 IMU</td><td>Depth Pro 點雲 RANSAC 找水平桌面</td><td>逐幀雜訊大 (p95 50°)、整體偏約 10°;預設固定為整段中位數,無法估 yaw</td></tr>
-  </table>
+  <p>獨立的 <code>slam/slam.h5</code> 採原始影片的影格索引與相機座標。<code>pose_quality</code> 記錄 0 無效、1 可靠、2 內插。<code>T_world_cam_track</code> 是第一輪軌跡，<code>T_world_cam_ungated</code> 是套用品質門檻前的位姿。合併時保留 <code>T_world_cam_raw</code> 作為再次對齊與平滑的輸入。</p>
+
+  <h3>三種座標系</h3>
+  <div class="grid">
+    <article class="card"><h3>相機 <code>*_cam</code></h3><p>彩色相機為原點，OpenCV 慣例 x 右、y 下、z 前，以公尺表示 3D 座標。處理後座標遵循寫入 <code>results.h5</code> 的影像方向。</p></article>
+    <article class="card"><h3>水平 <code>*_world</code></h3><p>原點隨相機移動，y 沿重力朝下，z 是相機光軸的水平投影。以 <code>p_world = R_world_cam @ p_cam</code> 轉換，yaw 隨頭轉。</p></article>
+    <article class="card"><h3>SLAM 世界 <code>*_slam</code></h3><p>原點由 SLAM 地圖決定，合併對齊後 z 朝上，yaw 為任意固定方向。以 <code>p_slam = T_world_cam @ [p_cam, 1]</code> 轉換，包含相機平移。</p></article>
+  </div>
+  <p><code>wrist_pinch</code> 的原點為兩指尖中點，z 軸由手腕指向中點，x 軸取手掌橫向軸垂直於 z 的分量，y 軸為 <code>z × x</code>。</p>
+  <p class="refs">輸出定義 · <a href="02_process.py">02_process.py</a> · <a href="04_slam.py">04_slam.py</a> · <a href="egocap/poses.py">egocap/poses.py</a></p>
 </section>
 
 <section id="rerun">
-  <h2>8. 部分重跑 (免重跑 Depth Pro / WiLoR)</h2>
-  <table>
-    <tr><th>指令</th><th>用途</th></tr>
-    <tr><td><code>02_process.py &lt;s&gt; --smooth-only</code></td><td>只重跑時序平滑</td></tr>
-    <tr><td><code>02_process.py &lt;s&gt; --gravity-only [--camera-angle 60|median|dynamic] [--gravity-source table]</code></td><td>只重估相機角度 / 水平座標</td></tr>
-    <tr><td><code>02_process.py &lt;s&gt; --body-only --shoulder-width 0.40</code></td><td>只重算身體骨架</td></tr>
-    <tr><td><code>02_process.py &lt;s&gt; --redo</code></td><td>整段重處理 (之後需 <code>04_slam.py &lt;s&gt; --merge-only</code>)</td></tr>
-    <tr><td><code>04_slam.py &lt;s&gt; --merge-only </code></td><td>不重跑 SLAM,只合併結果 / 重做對齊</td></tr>
-  </table>
+  <h2>9. 部分重跑與更新順序</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">指令參數</th><th scope="col">更新內容</th></tr></thead>
+      <tbody>
+        <tr><td><code>02_process.py &lt;session&gt; --scale-only</code></td><td>用既有 <code>joints_cam_model</code> 重算 ViDiHand2 尺度，更新平滑及衍生資料。適用於 ViDiHand2 結果。</td></tr>
+        <tr><td><code>02_process.py &lt;session&gt; --smooth-only</code></td><td>重做平滑並更新衍生資料。若已有 SLAM 位姿，預設在可用幀採世界座標平滑。</td></tr>
+        <tr><td><code>02_process.py &lt;session&gt; --gravity-only --camera-angle dynamic</code></td><td>重估桌面與水平座標，更新高度、骨架及位姿。之後可執行 04 的 <code>--merge-only</code> 恢復 SLAM 重力。</td></tr>
+        <tr><td><code>02_process.py &lt;session&gt; --body-only</code></td><td>沿用已有的水平座標重算上半身，可搭配身體尺寸參數。</td></tr>
+        <tr><td><code>02_process.py &lt;session&gt; --redo</code></td><td>整段重處理並重建 <code>results.h5</code>。若已有同一錄影的 <code>slam.h5</code>，用 04 的 <code>--merge-only</code> 補回 <code>/slam</code>。</td></tr>
+        <tr><td><code>04_slam.py &lt;session&gt; --merge-only</code></td><td>從既存 <code>slam.h5</code> 重做對齊與合併，並更新相關手部與骨架結果。<code>--skip-done</code> 在已有軌跡時也採此路徑。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>02 與 04 的合併步驟共用同一 session 的 <code>.lock</code>，避免同時寫入 <code>results.h5</code>。要讓 <code>viz.rrd</code> 反映最新結果，更新 HDF5 後重跑 03。03 的 <code>--skip-done</code> 會保留已有的錄製檔。</p>
+  <p class="refs">局部更新流程 · <a href="02_process.py">02_process.py</a> · <a href="04_slam.py">04_slam.py</a> · <a href="03_visualize.py">03_visualize.py</a></p>
+</section>
+
+<section id="experiments">
+  <h2>10. Graph SLAM 實驗</h2>
+  <p><code>experiments/graph_slam/</code> 用 GTSAM 聯合因子圖比較 04 的 ORB-SLAM3。它使用 02 的手部遮罩及 04 的基準結果，將各變體的軌跡寫到 <code>slam_graph/&lt;variant&gt;/slam.h5</code>。消融項目包含深度因子、回訪約束、平滑先驗、外點剔除與手部遮罩。</p>
+  <p>既有結果以 5 段坐姿錄影比較 SIFT 跨幀重投影、深度一致性、抖動與覆蓋率。這些錄影缺少真值、IMU 和 AprilTag，指標描述軌跡的內部一致性與穩定度。</p>
+  <p class="refs">實驗方法與既有結果 · <a href="experiments/graph_slam/README.md">實驗 README</a> · <a href="experiments/graph_slam/results/report.md">消融報告</a></p>
 </section>
 
 <section id="issues">
-  <h2>9. 已知限制與注意事項</h2>
+  <h2>11. 已知限制</h2>
   <ul>
-    <li>相機硬體上限約 22.6 fps,處理以 <code>timestamps.csv</code> 的真實時間為準。</li>
-    <li>上半身為<b>推算值</b> (假設軀幹直立且朝向同頭),非實測。</li>
-    <li>VO 為單目,尺度會漂移,<code>scale_drift</code> &gt; 15% 代表不可靠。</li>
-    <li><code>depth_pro.pt</code> 目前為指向舊 EgoCap 專案的 symlink,移機需重新下載。</li>
-    <li>IMU lever arm 以實測值覆寫 Kalibr 結果;<code>kalibr_import.py</code> 重跑後須手動恢復。</li>
-    <li>重新標定相機內參後,Kalibr 外參 (4.4) 也必須重做;舊 session 需 <code>--calib … --redo</code>。</li>
-    <li>02 <code>--redo</code> 會清除 results.h5 的 <code>/slam</code>,需以 <code>--merge-only</code> 補回。</li>
+    <li>主流程需要 RealSense <code>depth.h5</code>。僅有 RGB 的舊 USB 錄影無法交給 02 或 04 處理。太近、反光或被遮擋的位置可能缺少深度。手部 <code>source</code> 的 0 表示無效，1 表示採用深度校正，2 表示採用模型的備援尺度或平移。</li>
+    <li>低紋理、快速轉動或遮擋可能使 SLAM 追蹤中斷。多個地圖產生時，輸出以最大地圖為準，其他段落可能缺少位姿。</li>
+    <li>新 D435IF 錄影需要可同步到影格的 IMU 樣本。IMU 方向可在桌面缺失時完成重力對齊，對齊幀的桌高為 NaN。沒有相容 IMU 的舊 RealSense 錄影仍使用桌面與頭部水平約束。</li>
+    <li>上半身假設軀幹直立且朝向與頭相同，頸、肩、骨盆與肘的位置均為推算。</li>
   </ul>
+  <p class="refs">限制與疑難排解 · <a href="README.md">README.md §2.7</a> · <a href="04_slam.py">04_slam.py</a> · <a href="egocap/body.py">egocap/body.py</a></p>
 </section>
-
 </main>
-<footer>EgoCap_V3 架構報告 · 內容依專案 README 與原始碼結構整理</footer>
+<footer>依此版本的專案文件、註解與原始碼整理。錄影、推論與軌跡品質未做實機驗證。</footer>
 </body>
 </html>

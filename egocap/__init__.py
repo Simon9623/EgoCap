@@ -1,4 +1,4 @@
-"""EgoCap_V3 共用模組: RealSense D435F (彩色 + 硬體深度) + WiLoR 手部 3D (相機座標)。
+"""EgoCap_V3 共用模組: RealSense D435IF RGB-D 與 IMU、手部 3D 與 SLAM。
 
 匯入時把本地 WiLoR 放到 sys.path 最前面。
 """

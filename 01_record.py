@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 1: 用 Intel RealSense D435F / D435IF 錄製彩色影片 + 硬體深度 (+ IMU)。
+"""Step 1: 用 Intel RealSense D435IF 錄製彩色影片、硬體深度與 IMU。
 
 每次錄影產生 data/raw/<YYYYmmdd_HHMMSS>/:
   video.mp4      彩色 (內參取自裝置原廠標定, pinhole 無畸變, 不需要另外標定)
@@ -8,8 +8,8 @@
   timestamps.csv frame, t, t_hw_ms, t_arrival, rs_frame, rs_depth_frame (不變 = 深度沒有更新)
                  t = 彩色影格硬體時間戳 (換成 time.monotonic 時鐘), 以第一幀為 0
   calib.json     原廠彩色內參 (不需要另外標定)
-  imu.csv        (D435IF / D435i 有 IMU 時, --no-imu 關閉) t, sensor (0 陀螺儀 rad/s, 1 加速度計 m/s^2), x, y, z;
-                 與 timestamps.csv 同時間軸。04_slam.py 用它跑 RGB-D-Inertial
+  imu.csv        t, sensor (0 陀螺儀 rad/s, 1 加速度計 m/s^2), x, y, z;
+                 與 timestamps.csv 同時間軸。02 / 04 用它對齊重力，04 也用於 RGB-D-Inertial。
   meta.json      (imu: 取樣率, T_imu_color 原廠外參, 樣本數)
 
 用法: python3 01_record.py                              # 640x480 @ 30 fps
@@ -54,11 +54,11 @@ from egocap.usbcam import UsbCamera, format_camera, list_cameras, resolve_usb_ca
 
 
 class Recorder:
-    def __init__(self, out_root: Path, calib: dict, size, fps, depth_size, depth_attrs: dict, usbs=(), imu_info=None):
+    def __init__(self, out_root: Path, calib: dict, size, fps, depth_size, depth_attrs: dict, usbs, imu_info):
         """calib: RealSense 原廠內參 (RealSenseCamera.calib()), 寫成 calib.json。
         depth_attrs: cap.depth_attrs(), 寫進 depth.h5 供 PC 上對齊。
         usbs: 額外的 USB 相機 (UsbCamera), 第一台記在 meta.json 的 usb_camera, 第二台 usb_camera2。
-        imu_info: cap.imu_info (None = 沒有 IMU), 有的話寫 imu.csv (write_imu)。"""
+        imu_info: cap.imu_info 的取樣率及原廠外參。"""
         self.dir = out_root / datetime.now().strftime("%Y%m%d_%H%M%S")
         self.dir.mkdir(parents=True)
         save_calib(self.dir / "calib.json", calib)
@@ -77,15 +77,14 @@ class Recorder:
         for usb in self.usbs:
             usb.start_recording(self.dir)
         self.imu_info = imu_info
-        self.imu_file = open(self.dir / "imu.csv", "w") if imu_info else None
+        self.imu_file = open(self.dir / "imu.csv", "w")
         self.imu_n = [0, 0]
-        if self.imu_file:
-            self.imu_file.write("t,sensor,x,y,z\n")
+        self.imu_file.write("t,sensor,x,y,z\n")
 
     def write_imu(self, samples: np.ndarray):
         """cap.imu_samples() (t 為 monotonic 時鐘) -> imu.csv (t 以第一幀為 0, 和 timestamps.csv 相同)。
         第一幀之前的樣本只留最後 0.1 s。"""
-        if self.imu_file is None or self.t0 is None or not len(samples):
+        if self.t0 is None or not len(samples):
             return
         s = samples[samples[:, 0] >= self.t0 - 0.1]
         for t, k, x, y, z in s:
@@ -111,10 +110,9 @@ class Recorder:
     def close(self, t, imu_samples=None):
         self.writer.release()
         self.ts_file.close()
-        if self.imu_file is not None:
-            if imu_samples is not None:
-                self.write_imu(imu_samples)
-            self.imu_file.close()
+        if imu_samples is not None:
+            self.write_imu(imu_samples)
+        self.imu_file.close()
         n_depth = self.depth.close()
         dur = (t - self.t0) if self.t0 is not None else 0.0
         meta = {"frames": self.n, "duration_s": round(dur, 3),
@@ -130,12 +128,13 @@ class Recorder:
             if u.get("measured_fps") and fix_mp4_fps(self.dir / usb.video_file, u["measured_fps"]):
                 u["mp4_fps"] = u["measured_fps"]
             print(f"USB 相機{'' if i == 0 else f' {i + 1}'}: {u.get('frames', 0)} 幀, 實際 {u.get('measured_fps')} fps")
-        if self.imu_info:
-            meta["imu"] = {**self.imu_info, "file": "imu.csv", "gyro_samples": self.imu_n[0],
-                           "accel_samples": self.imu_n[1]}
-            print(f"IMU: 陀螺儀 {self.imu_n[0]} 筆, 加速度計 {self.imu_n[1]} 筆")
-            if dur > 1 and self.imu_n[0] < 0.5 * dur * self.imu_info["gyro_hz"]:
-                print(f"[注意] IMU 樣本太少 (陀螺儀 {self.imu_n[0] / dur:.0f} Hz, 要求 {self.imu_info['gyro_hz']:.0f} Hz)")
+        meta["imu"] = {**self.imu_info, "file": "imu.csv", "gyro_samples": self.imu_n[0],
+                       "accel_samples": self.imu_n[1]}
+        print(f"IMU: 陀螺儀 {self.imu_n[0]} 筆, 加速度計 {self.imu_n[1]} 筆")
+        if min(self.imu_n) < 2:
+            print("[warn] IMU 缺少可用樣本，此錄影無法進行 IMU 重力對齊")
+        elif dur > 1 and self.imu_n[0] < 0.5 * dur * self.imu_info["gyro_hz"]:
+            print(f"[注意] IMU 樣本太少 (陀螺儀 {self.imu_n[0] / dur:.0f} Hz, 要求 {self.imu_info['gyro_hz']:.0f} Hz)")
         meta.update(self.extra_meta)
         if meta["measured_fps"]:
             meta["mp4_fps"] = meta["measured_fps"] if fix_mp4_fps(self.dir / "video.mp4", meta["measured_fps"]) \
@@ -232,13 +231,12 @@ def usb_preview(usbs, headless=False, duration=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--serial", help="指定 RealSense 裝置序號 (接多台時)")
+    ap.add_argument("--serial", help="指定實體 D435IF 序號 (接多台或 D435IF 通報為 D435I 時)")
     ap.add_argument("--rs-size", type=int, nargs=2, default=[640, 480], metavar=("W", "H"),
                     help="彩色解析度 (02 / 04 處理時深度會對齊到這個解析度)")
     ap.add_argument("--rs-depth-size", type=int, nargs=2, default=[640, 480], metavar=("W", "H"),
                     help="深度感測器解析度 (USB 3 時 848 480 最準; 最近可量距離約 0.2 m)")
     ap.add_argument("--no-emitter", action="store_true", help="關閉 IR 投射器 (深度會變差)")
-    ap.add_argument("--no-imu", action="store_true", help="不錄 IMU (D435IF / D435i 預設會錄 imu.csv)")
     ap.add_argument("--fps", type=float, default=30.0, help="要求的相機 FPS")
     ap.add_argument("--exposure", type=float,
                     help="彩色固定曝光值 (關閉自動曝光), 單位 100 µs (例如 150 = 15 ms), 30 fps 需 < 333,太暗再加 --gain")
@@ -294,14 +292,14 @@ def main():
         return usb_preview(usbs, args.headless, args.duration)
 
     cap = RealSenseCamera(args.serial, tuple(args.rs_size), tuple(args.rs_depth_size), args.fps,
-                          args.exposure, args.gain, emitter=not args.no_emitter, imu=not args.no_imu)
+                          args.exposure, args.gain, emitter=not args.no_emitter)
     rec_calib = cap.calib()
     fps = cap.fps
     print(f"{cap.info.get('name')} (序號 {cap.info.get('serial_number')}, 韌體 {cap.info.get('firmware_version')}, "
           f"USB {cap.info.get('usb_type_descriptor')}): 彩色 {cap.size[0]}x{cap.size[1]} + 深度 @ {fps:.0f} fps, "
           f"f = {cap.intr.fx:.1f} px   [v] 錄影  [q] 離開")
     print(f"相機設定: {cap.settings}")
-    cam_meta = {"camera": "realsense", "camera_settings": cap.settings, "realsense": cap.info,
+    cam_meta = {"camera": "realsense", "camera_settings": cap.settings, "realsense": cap.info, "imu_required": True,
                 "rs_depth_size": args.rs_depth_size, "timestamp_source": "realsense global time"}
     W, H = cap.size
 
